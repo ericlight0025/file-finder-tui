@@ -4,6 +4,16 @@
 
 `hybrid-flat-index` 分支保留原本的 Textual 介面、分頁與全部鍵盤操作，索引改用「平面索引」：啟動時在背景把根目錄下的所有資料夾與符合「類型」的檔案名稱讀入記憶體，之後每次打字只比對記憶體，不再逐一讀取資料夾。索引以 SQLite 保存在設定檔旁的 `.file-finder-flat-index.sqlite3`，重開程式立即可用，再於背景重新掃描。收藏寫入 `favorites.json`，類型欄寫入 `preferences.json`，三者都在設定檔旁。
 
+## 畫面
+
+以下截圖都使用假資料（`D:\示範` 下的虛構專案），不是任何人的實際檔案。
+
+| 首頁：設定的根目錄 | 搜尋：所有關鍵字都要符合 |
+| --- | --- |
+| ![首頁](docs/screenshots/home.png) | ![搜尋](docs/screenshots/search.png) |
+| **搜尋語法：`ext:sql 契變` 只看 SQL** | **資料夾瀏覽：路徑只在上方** |
+| ![搜尋語法](docs/screenshots/syntax.png) | ![資料夾瀏覽](docs/screenshots/browse.png) |
+
 ## 實作方式與範圍
 
 程式切成「不依賴介面的 `finder/` 套件」與「Textual 介面的 `ui/` 套件」，每個模組只負責一件事：
@@ -243,6 +253,7 @@ file-finder-tui/
 ├── requirements.txt
 ├── README.md
 ├── security-review.md
+├── docs/screenshots/     # README 截圖（假資料）
 ├── LICENSE                 # MIT 授權條款
 └── tests/
     ├── conftest.py
