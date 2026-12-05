@@ -3,8 +3,11 @@ __pycache__/
 .pytest_cache/
 *.pyc
 .favorites-*.tmp
+.preferences-*.tmp
 .file-finder-index.sqlite3*
+.file-finder-flat-index.sqlite3*
 
-# 個人搜尋路徑與收藏只保存在本機。
+# 個人搜尋路徑、收藏與類型偏好只保存在本機。
 /config.json
 /favorites.json
+/preferences.json

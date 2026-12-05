@@ -1,6 +1,26 @@
 # file-finder-tui 弱點掃描
 
-## 2026-10-02 Windows 啟動器修正
+## 2026-12-05 混合版（hybrid-flat-index）複核
+
+本分支保留原介面，將 `backend.py` 拆成 `finder/` 套件，目錄快取改為平面索引。以下為這次改動的安全影響；原有 FF-01～FF-03 防護與測試全部保留。
+
+| 改動 | 風險 | 處理與驗證 |
+| --- | --- | --- |
+| 平面索引 SQLite 快取 `.file-finder-flat-index.sqlite3` | 被竄改或外來的資料庫可能注入異常路徑、造成大量記憶體使用，或被本程式覆寫 | 只用 JSON 與 SQL 參數，不使用 pickle（`test_cache_never_uses_pickle`）。載入時驗證版本、設定簽章、每筆名稱（拒絕 NUL、`/`、`\`、孤立 surrogate）、型別與時間；任一分塊非文字、超過 64 MiB 或總數超過 5,000,000 筆即整份拒絕並重新掃描。表格不符或版本不同的資料庫保留原檔不覆寫。快取路徑本身與父路徑若為連結／reparse point 則拒絕讀寫。保存在單一交易內整份替換，取消或不完整的掃描不保存 |
+| `Ctrl+F5` 清除快取 | 誤刪使用者檔案 | 只對本程式的兩個資料表執行 SQL DELETE，不刪除任何檔案（`test_clear_only_removes_cache_records_not_source_files`） |
+| 掃描整個 `C:\` | 跟隨 junction 跨出範圍或形成循環；大量無權限資料夾 | 掃描不跟隨符號連結與 reparse point，並計數顯示；讀取錯誤單獨計數，最多保留 10,000 筆，不中斷掃描 |
+| 類型偏好 `preferences.json` | 異常內容或寫入失敗覆蓋原檔 | 2 MiB 讀取上限、副檔名逐項驗證（不允許路徑字元與控制字元）；暫存檔、`fsync`、`os.replace` 原子保存，失敗保留原檔；損壞時退回預設值 |
+| `Ctrl+K` 複製路徑 | 執行到工作目錄或 PATH 中的假 `clip.exe`；把路徑當指令執行 | `clip.exe` 只從 Windows 系統目錄（`GetSystemDirectoryW`）取得，參數為固定清單、不經 shell；路徑只以 UTF-16 文字送入 stdin，5 秒逾時。不開啟或執行選取的項目 |
+| 搜尋語法 `regex:` | 使用者輸入的正規表示式錯誤或過慢 | 語法錯誤顯示為「搜尋語法錯誤」不會讓程式結束；搜尋在背景執行緒進行，新輸入會取消舊搜尋。正規表示式只比對檔名，仍可能因極端寫法變慢，屬使用者自行輸入 |
+| `excludes` 設定 | 非預期的萬用字元 | 只做名稱或完整路徑比對（`fnmatch`），不執行；清單最多 1,000 項 |
+
+工具：Bandit 1.9.4 掃描 `main.py launch.py finder ui`，沒有中、高風險；5 項低風險都是 subprocess 使用提示，其中 3 項為原有的 `launch.py`，2 項為上述以固定系統路徑呼叫 `clip.exe`。pip-audit 2.10.1 檢查 `requirements.txt`，沒有已知漏洞。pyflakes 無警告。
+
+驗證：Linux／Python 3.12.14 全套測試 201 通過、2 略過（Windows junction）；`test_launcher.py` 3 項需要 Windows 專用的 `subprocess.CREATE_NO_WINDOW`，在 Linux 失敗，main 分支相同。
+
+剩餘限制：索引快取未加密，內含路徑與檔名，須以 Windows 帳戶與檔案權限保護（已排除 Git）。背景重掃不是即時監看，搜尋結果可能落後檔案系統最多一個重掃間隔；開啟前仍會檢查目標本身。以下為先前的紀錄，其中提到的 `backend.py`、200 筆上限、目錄快取與 1,000,000 筆還原上限，已由本節取代。
+
+## 2026-10-02 Windows 啟動器修正（先前紀錄）
 
 本機已修正兩項可重現的啟動器風險：以 Windows API 取得 PowerShell 與 Windows Terminal 的固定位置，避免工作目錄／PATH 中的同名 EXE 被選中；以 `-I` 隔離模式查詢 Textual 套件 metadata，避免探測時執行工作目錄或 PYTHONPATH 中的同名 Python 模組。BAT 只呼叫專案 `.venv`，PowerShell 不載入 profile，TUI 忽略外來 Python 環境設定與使用者套件。
 
@@ -71,9 +91,9 @@
 ```powershell
 python -m pip install pip-audit==2.10.1 bandit==1.9.4 pytest
 python -m pip_audit -r requirements.txt --strict
-python -m bandit main.py backend.py
+python -m bandit -r main.py launch.py finder ui
 python -m pytest -q
-python -m compileall -q main.py backend.py tests
+python -m compileall -q main.py finder ui tests
 ```
 
 最後一次全套測試：110 通過、1 略過（Windows junction）；編譯檢查及 `git diff --check` 通過。安全測試使用暫存檔案與 opener 替身，不執行實際不可信程式。

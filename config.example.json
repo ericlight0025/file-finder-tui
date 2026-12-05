@@ -1,8 +1,9 @@
 {
   "roots": [
-    {"name": "Project A", "path": "C:\\Projects\\Alpha"},
-    {"name": "Project B", "path": "C:\\Projects\\Beta"},
-    {"name": "Project C", "path": "U:\\SQL"}
+    {"name": "C 槽", "path": "C:\\"},
+    {"name": "SQL", "path": "U:\\SQL"}
   ],
-  "max_scan_entries": 250000
+  "extensions": ["java", "sql", "txt", "md"],
+  "excludes": ["$Recycle.Bin", "System Volume Information", "node_modules", ".git", "__pycache__", "C:\\Windows"],
+  "refresh_minutes": 10
 }

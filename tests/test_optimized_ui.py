@@ -1,14 +1,17 @@
 """驗證虛擬清單、誤開防護與啟動後索引核對。"""
 
 import asyncio
+import json
 from pathlib import Path
 from threading import Event
 
-from textual.widgets import Collapsible, Input, OptionList, Select, Static
+from textual.widgets import Collapsible, Input, Select, Static
 from textual.color import Color
 
-import backend
-from backend import DirectoryIndex, Item
+import finder
+import finder.index
+import finder.scanner
+from finder import Item
 from main import ConfirmOpen, FileFinderApp, FileList, THEME_OPTIONS, View
 
 
@@ -25,7 +28,7 @@ def test_status_update_after_widget_unmount_is_safe(project):
     async def scenario():
         app = FileFinderApp(file)
         async with app.run_test() as pilot:
-            await wait_until(lambda: app.config is not None)
+            await wait_until(lambda: app.config is not None and app.index.state().ready and not app.indexing)
             await app.query_one("#status", Static).remove()
             app.set_status("背景保存完成")
             await pilot.pause()
@@ -40,12 +43,12 @@ def test_status_shows_transient_index_lock_until_saved(project):
     async def scenario():
         app = FileFinderApp(file)
         async with app.run_test() as pilot:
-            await wait_until(lambda: app.config is not None)
-            app.directory_index.warning = "索引快取暫時被鎖定，稍後重試"
+            await wait_until(lambda: app.config is not None and app.index.state().ready and not app.indexing)
+            app.index.store.warning = "索引快取暫時被鎖定，稍後重試"
             app.set_status("準備搜尋")
             shown = str(app.query_one("#status", Static).render())
             assert "暫時被鎖定" in shown and "已改用記憶體索引" not in shown
-            app.directory_index.warning = ""
+            app.index.store.warning = ""
             app.set_status("準備搜尋")
             assert "暫時被鎖定" not in str(app.query_one("#status", Static).render())
             await pilot.pause()
@@ -65,7 +68,7 @@ def test_theme_dropdown_changes_palette_without_resetting_view(project, monkeypa
         app = FileFinderApp(file)
         assert not app.no_color
         async with app.run_test(size=(110, 40)) as pilot:
-            await wait_until(lambda: app.config is not None)
+            await wait_until(lambda: app.config is not None and app.index.state().ready and not app.indexing)
             selector = app.query_one("#theme-select", Select)
             assert selector.value == THEME_OPTIONS[0][1].name
             app.set_input("report")
@@ -103,7 +106,7 @@ def test_help_starts_collapsed_and_can_toggle(project):
     async def scenario():
         app = FileFinderApp(file)
         async with app.run_test(size=(110, 40)) as pilot:
-            await wait_until(lambda: app.config is not None)
+            await wait_until(lambda: app.config is not None and app.index.state().ready and not app.indexing)
             help_panel = app.query_one("#help", Collapsible)
             await pilot.pause()
             assert help_panel.collapsed
@@ -129,7 +132,7 @@ def test_name_and_modified_time_share_row_after_resize(project):
     async def scenario():
         app = FileFinderApp(file)
         async with app.run_test(size=(110, 40)) as pilot:
-            await wait_until(lambda: app.config is not None)
+            await wait_until(lambda: app.config is not None and app.index.state().ready and not app.indexing)
             app.navigation.view = View("browse", directory=root, items=(item,))
             app.render_view()
             results = app.query_one(FileList)
@@ -159,7 +162,7 @@ def test_large_list_formats_only_visible_items_and_keeps_last_item_reachable(pro
     async def scenario():
         app = FileFinderApp(file, opener=opened.append)
         async with app.run_test(size=(110, 40)) as pilot:
-            await wait_until(lambda: app.config is not None)
+            await wait_until(lambda: app.config is not None and app.index.state().ready and not app.indexing)
             app.navigation.view = View("browse", directory=root, items=items)
             app.render_view()
             results = app.query_one(FileList)
@@ -197,7 +200,7 @@ def test_single_click_does_not_execute_and_double_click_still_confirms(project):
     async def scenario():
         app = FileFinderApp(file, opener=opened.append)
         async with app.run_test(size=(110, 40)) as pilot:
-            await wait_until(lambda: app.config is not None)
+            await wait_until(lambda: app.config is not None and app.index.state().ready and not app.indexing)
             await pilot.press("down", "enter")
             await wait_until(lambda: app.navigation.view.report is not None)
             assert await pilot.click("#results", offset=(5, 1))
@@ -213,77 +216,132 @@ def test_single_click_does_not_execute_and_double_click_still_confirms(project):
     asyncio.run(scenario())
 
 
-def test_f5_search_reuses_unchanged_directories_but_ctrl_f5_rebuilds(project, monkeypatch):
+def test_f5_rescans_index_and_ctrl_f5_clears_cache(project, monkeypatch):
+    """F5 立即重掃所有根目錄並更新結果；Ctrl+F5 先清除快取紀錄再完整重建。"""
     config, file = project
     for root in config.roots:
         (root.path / "report.txt").touch()
     calls = []
-    original = backend.os.scandir
+    original = finder.scanner.os.scandir
 
     def counted(path):
         calls.append(Path(path))
         return original(path)
 
-    monkeypatch.setattr(backend.os, "scandir", counted)
+    monkeypatch.setattr(finder.scanner.os, "scandir", counted)
+    cleared = []
+    original_clear = finder.IndexStore.clear
+    monkeypatch.setattr(finder.IndexStore, "clear", lambda self: (cleared.append(True), original_clear(self))[1])
 
     async def scenario():
         app = FileFinderApp(file)
         async with app.run_test(size=(110, 40)) as pilot:
-            await wait_until(lambda: app.config is not None)
+            await wait_until(lambda: app.config is not None and app.index.state().ready and not app.indexing)
             app.query_one(Input).value = "report"
-            await wait_until(lambda: app.navigation.view.report is not None)
+            await wait_until(lambda: app.navigation.view.report is not None and app.navigation.view.report.total == 3)
             calls.clear()
-            await pilot.press("f5")
-            await wait_until(lambda: app.navigation.view.report is not None)
-            assert not calls
             (config.roots[1].path / "report-new.txt").touch()
             await pilot.press("f5")
-            await wait_until(lambda: app.navigation.view.report is not None)
-            assert app.navigation.view.report.total == 4
-            assert calls == [config.roots[1].path]
-            calls.clear()
+            await wait_until(lambda: not app.indexing and app.navigation.view.report is not None
+                             and app.navigation.view.report.total == 4)
+            assert {root.path for root in config.roots} <= set(calls)
+            assert not cleared
             await pilot.press("ctrl+f5")
-            await wait_until(lambda: app.navigation.view.report is not None)
-            assert set(calls) == {root.path for root in config.roots}
+            await wait_until(lambda: bool(cleared) and not app.indexing and app.navigation.view.report is not None
+                             and app.navigation.view.report.total == 4)
 
     asyncio.run(scenario())
 
 
-def test_restart_background_check_updates_current_query_after_nested_change(project, monkeypatch):
+def test_restart_uses_cache_then_background_rescan_updates_current_query(project, monkeypatch):
+    """重開時先用快取（立即可搜尋），背景重掃完成後自動更新目前的搜尋結果。"""
     config, file = project
     root = config.roots[0].path
     child = root / "child"
     child.mkdir()
-    index = DirectoryIndex(file.with_name(".file-finder-index.sqlite3"))
-    backend.scan_names(config, "new", index=index)
-    index.flush()
+    store = finder.IndexStore(file.with_name(".file-finder-flat-index.sqlite3"))
+    cached = finder.FlatIndex(store)
+    loaded = finder.load_config(file)
+    cached.configure(tuple(r.path for r in loaded.roots), loaded.extensions, loaded.excludes)
+    cached.rebuild(Event())
     target = child / "new.txt"
+    target.touch()
     started, release = Event(), Event()
-    original = DirectoryIndex.check_changes
+    original = finder.index.scan
 
-    def delayed(self, cancel, *args, **kwargs):
+    def delayed(*args, **kwargs):
         started.set()
         assert release.wait(5)
-        return original(self, cancel, *args, **kwargs)
+        return original(*args, **kwargs)
 
-    monkeypatch.setattr(DirectoryIndex, "check_changes", delayed)
+    monkeypatch.setattr(finder.index, "scan", delayed)
 
     async def scenario():
         app = FileFinderApp(file)
         try:
-            async with app.run_test(size=(110, 40)) as pilot:
-                await wait_until(started.is_set)
-                assert app.index_checking
-                assert "背景核對" in str(app.query_one("#status", Static).render())
+            async with app.run_test(size=(110, 40)):
+                await wait_until(lambda: started.is_set() and app.config is not None)
+                assert app.index.state().from_cache
+                app.set_status(app.navigation.view.status)
+                assert "背景重掃" in str(app.query_one("#status", Static).render())
                 app.query_one(Input).value = "new"
                 await wait_until(lambda: app.navigation.view.report is not None)
                 assert not app.navigation.view.items
-                # 搜尋完成後才變動；畫面上的結果只能靠背景核對更新。
-                target.touch()
                 release.set()
-                await wait_until(lambda: not app.index_checking and app.navigation.view.report is not None and app.navigation.view.report.total == 1)
+                await wait_until(lambda: not app.indexing and app.navigation.view.report is not None
+                                 and app.navigation.view.report.total == 1)
                 assert app.navigation.view.items[0].path == target
         finally:
             release.set()
+
+    asyncio.run(scenario())
+
+
+def test_periodic_rescan_picks_up_new_files(project):
+    config, file = project
+    data = json.loads(file.read_text(encoding="utf-8"))
+    data["refresh_minutes"] = 10
+    file.write_text(json.dumps(data), encoding="utf-8")
+
+    async def scenario():
+        app = FileFinderApp(file)
+        async with app.run_test(size=(110, 40)):
+            await wait_until(lambda: app.config is not None and app.index.state().ready and not app.indexing)
+            assert app.config.refresh_minutes == 10
+            app.query_one(Input).value = "later"
+            await wait_until(lambda: app.navigation.view.report is not None)
+            assert app.navigation.view.report.total == 0
+            (config.roots[2].path / "later.txt").touch()
+            app.periodic_rescan()
+            await wait_until(lambda: not app.indexing and app.navigation.view.report is not None
+                             and app.navigation.view.report.total == 1)
+
+    asyncio.run(scenario())
+
+
+def test_ctrl_k_copies_full_path_only_from_list(project):
+    """Ctrl+K 只在清單有焦點時複製路徑；搜尋欄裡仍是「刪除游標後文字」。"""
+    config, file = project
+    target = config.roots[0].path / "報告 2026.txt"
+    target.touch()
+    copied = []
+
+    async def scenario():
+        app = FileFinderApp(file, clipboard_runner=lambda command, data: copied.append(data))
+        async with app.run_test(size=(110, 40)) as pilot:
+            await wait_until(lambda: app.config is not None and app.index.state().ready and not app.indexing)
+            search = app.query_one(Input)
+            search.value = "報告"
+            await wait_until(lambda: app.navigation.view.report is not None)
+            search.cursor_position = 1
+            await pilot.press("ctrl+k")
+            assert search.value == "報" and not copied
+            search.value = "報告"
+            await wait_until(lambda: app.navigation.view.report is not None and app.navigation.view.report.total == 1)
+            await pilot.press("down")
+            await pilot.press("ctrl+k")
+            await wait_until(lambda: bool(copied))
+            assert copied[0].decode("utf-16-le") == "\ufeff" + str(target)
+            await wait_until(lambda: "已複製路徑" in app.navigation.view.status)
 
     asyncio.run(scenario())

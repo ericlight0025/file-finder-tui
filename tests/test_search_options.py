@@ -1,64 +1,48 @@
-"""搜尋範圍、篩選排序及更新選取的回歸測試；只使用暫存資料。"""
+"""類型框、搜尋範圍、排序及更新選取的回歸測試；只使用暫存資料。"""
 
 import asyncio
+import json
 import os
 from dataclasses import replace
 from threading import Event
 
-import pytest
 from textual.widgets import Input, Select, Static
 
-from backend import DirectoryIndex, Favorites, Item, SearchOptions, browse_folder, scan_names, search_favorites, search_key
-from main import FileFinderApp, FileList, View
+import finder
+import finder.scanner
+from finder import Favorites, Item, SearchOptions, browse_folder, build_index, scan_names, search_favorites, search_key
+from main import FileFinderApp, FileList
 
 
-async def wait_until(predicate):
+async def wait_until(predicate, timeout=5):
     """等待真實背景工作回報，避免以固定睡眠判斷完成。"""
-    async with asyncio.timeout(5):
+    async with asyncio.timeout(timeout):
         while not predicate():
             await asyncio.sleep(0.01)
 
 
-@pytest.mark.parametrize("kind,names", [
-    ("all", {"report-folder", "report.SQL", "report.docx", "report.XLSM", "report.txt"}),
-    ("files", {"report.SQL", "report.docx", "report.XLSM", "report.txt"}),
-    ("folders", {"report-folder"}),
-    ("sql", {"report.SQL"}),
-    ("word", {"report.docx"}),
-    ("excel", {"report.XLSM"}),
-])
-def test_file_types_use_complete_index_and_case_insensitive_extensions(project, kind, names):
-    """篩選不縮減快取，下一個條件仍能找到其他類型。"""
+def ready(app):
+    return app.config is not None and app.index.state().ready and not app.indexing
+
+
+def test_types_limit_indexed_files_but_keep_folders(project):
+    """類型只篩選檔案；資料夾一律收錄，才能搜尋資料夾名稱並往下瀏覽。副檔名不分大小寫。"""
     config, _ = project
     root = config.roots[0].path
     (root / "report-folder").mkdir()
-    for name in ("report.SQL", "report.docx", "report.XLSM", "report.txt"):
+    for name in ("report.SQL", "report.docx", "report.Md", "report.txt"):
         (root / name).touch()
-    index = DirectoryIndex()
-    report = scan_names(config, "report", index=index, options=SearchOptions(kind))
-    assert {item.name for item in report.items} == names
-    assert report.total == len(names)
-    assert browse_folder(root, index=index).total == 5
+    typed = replace(config, extensions=("sql", "md"))
+    report = scan_names(typed, "report")
+    assert {item.name for item in report.items} == {"report-folder", "report.SQL", "report.Md"}
+    # 全部類型（空白）時收錄所有檔案。
+    assert scan_names(config, "report").total == 5
+    # 瀏覽同樣只顯示資料夾與符合類型的檔案。
+    assert {item.name for item in browse_folder(root, extensions=("sql",)).items} == {"report-folder", "report.SQL"}
 
 
-def test_filter_and_time_sort_happen_before_result_limit(project):
-    """大量資料夾不能擠掉 SQL；最新項目必須在取前 200 筆前排序。"""
-    config, _ = project
-    root = config.roots[0].path
-    for number in range(215):
-        (root / f"report-folder{number:03}").mkdir()
-        path = root / f"report{number:03}.sql"
-        path.touch()
-        os.utime(path, (1_700_000_000 + number, 1_700_000_000 + number))
-    report = scan_names(config, "report", options=SearchOptions("sql", "modified"))
-    assert report.complete and report.total == 215 and len(report.items) == 200
-    assert report.items[0].name == "report214.sql"
-    assert report.items[-1].name == "report015.sql"
-    assert all(not item.is_dir for item in report.items)
-
-
-def test_local_scope_does_not_visit_other_roots_and_recursion_reuses_cache(project, monkeypatch):
-    """目前資料夾只查直接內容；遞迴才展開子資料夾，保留完整快取。"""
+def test_local_scope_uses_index_without_rescanning(project, monkeypatch):
+    """目前資料夾只查直接內容、包含子資料夾才往下；都直接用記憶體索引，不再讀磁碟。"""
     config, _ = project
     directory = config.roots[0].path / "report-scope"
     child = directory / "child"
@@ -67,37 +51,38 @@ def test_local_scope_does_not_visit_other_roots_and_recursion_reuses_cache(proje
     direct.touch()
     deep.touch()
     (config.roots[1].path / "report.sql").touch()
-    import backend
-    original = backend.os.scandir
-    calls = []
-
-    def counted(path):
-        calls.append(path)
-        return original(path)
-
-    monkeypatch.setattr(backend.os, "scandir", counted)
-    index = DirectoryIndex()
+    index = build_index(config)
+    monkeypatch.setattr(finder.scanner.os, "scandir", lambda *_: (_ for _ in ()).throw(AssertionError("不得重新掃描")))
     direct_report = scan_names(config, "report", index=index, directory=directory, recursive=False)
     assert {item.path for item in direct_report.items} == {direct}
-    assert calls == [directory]
-    calls.clear()
     recursive_report = scan_names(config, "report", index=index, directory=directory)
     assert {item.path for item in recursive_report.items} == {direct, deep}
-    assert calls == [child]
-    assert recursive_report.cached_directories == 1
+    assert scan_names(config, "report", index=index).total == 4
 
 
-def test_scoped_search_keeps_cancel_and_scan_limit(project):
-    """局部搜尋仍遵守取消與掃描上限，不宣稱未掃完的結果完整。"""
+def test_scope_outside_roots_scans_only_that_folder(project, tmp_path):
+    """收藏的外部資料夾不在索引內：只即時掃描該資料夾，不加入索引。"""
+    config, _ = project
+    outside = tmp_path / "outside"
+    (outside / "child").mkdir(parents=True)
+    (outside / "report.sql").touch()
+    (outside / "child" / "report-deep.sql").touch()
+    index = build_index(config)
+    report = scan_names(config, "report", index=index, directory=outside, recursive=False)
+    assert [item.name for item in report.items] == ["report.sql"]
+    assert scan_names(config, "report", index=index, directory=outside).total == 2
+    assert scan_names(config, "report", index=index).total == 0
+
+
+def test_scoped_search_honours_cancel(project):
     config, _ = project
     root = config.roots[0].path
     for number in range(5):
         (root / f"report{number}.sql").touch()
-    report = scan_names(replace(config, max_scan_entries=2), "report", directory=root, recursive=False)
-    assert report.limited and report.scanned == 2 and not report.complete
+    index = build_index(config)
     cancel = Event()
     cancel.set()
-    assert scan_names(config, "report", cancel, directory=root).cancelled
+    assert scan_names(config, "report", cancel, index, directory=root).cancelled
 
 
 def test_time_sort_keeps_folders_first_and_unknown_times_last(project):
@@ -112,8 +97,19 @@ def test_time_sort_keeps_folders_first_and_unknown_times_last(project):
     assert [item.name for item in ordered] == ["old-dir", "new.sql", "old.sql", "unknown.sql"]
 
 
-def test_favorites_use_same_filter_and_sort(project):
-    """最愛名稱搜尋同樣支援類型，不擴充成收藏資料夾內的全域搜尋。"""
+def test_index_time_sort(project):
+    config, _ = project
+    root = config.roots[0].path
+    for index, name in enumerate(("report-old.sql", "report-new.sql", "report-mid.sql")):
+        path = root / name
+        path.touch()
+        os.utime(path, (100 + (2 if "new" in name else 1 if "mid" in name else 0),) * 2)
+    report = scan_names(config, "report", options=SearchOptions("modified"))
+    assert [item.name for item in report.items] == ["report-new.sql", "report-mid.sql", "report-old.sql"]
+
+
+def test_favorites_use_same_syntax_types_and_sort(project):
+    """最愛名稱搜尋支援相同語法與類型，不擴充成收藏資料夾內的全域搜尋。"""
     config, file = project
     favorites = Favorites(file.with_name("favorites.json"))
     root = config.roots[0].path
@@ -122,12 +118,14 @@ def test_favorites_use_same_filter_and_sort(project):
         path.touch()
         os.utime(path, (100 + index, 100 + index))
         favorites.toggle(path)
-    report = search_favorites(favorites, "report", Event(), options=SearchOptions("sql", "modified"))
+    report = search_favorites(favorites, "report ext:sql", Event(), options=SearchOptions("modified"))
     assert [item.name for item in report.items] == ["report-new.sql", "report.sql"]
+    report = search_favorites(favorites, "report", Event(), extensions=("docx",))
+    assert [item.name for item in report.items] == ["report.docx"]
 
 
 def test_ui_refresh_retains_path_after_insert_and_reports_removed_selection(project):
-    """真實 F5 重排後保持同一檔案；原檔案消失則明確提示。"""
+    """F5 重掃後重排仍選同一檔案；原檔案消失則明確提示。"""
     config, file = project
     root = config.roots[0].path
     target = root / "z-report.sql"
@@ -136,7 +134,7 @@ def test_ui_refresh_retains_path_after_insert_and_reports_removed_selection(proj
     async def scenario():
         app = FileFinderApp(file)
         async with app.run_test(size=(80, 30)) as pilot:
-            await wait_until(lambda: app.config is not None)
+            await wait_until(lambda: ready(app))
             await pilot.press("down", "enter")
             await wait_until(lambda: app.navigation.view.report is not None)
             assert app.navigation.view.items[app.navigation.view.selected].path == target
@@ -153,33 +151,32 @@ def test_ui_refresh_retains_path_after_insert_and_reports_removed_selection(proj
     asyncio.run(scenario())
 
 
-def test_changing_filter_discards_running_result_for_same_query(project, monkeypatch):
-    """即使文字未改，切換類型也不能被上一個慢查詢覆蓋。"""
-    import backend
+def test_changing_sort_discards_running_result_for_same_query(project, monkeypatch):
+    """即使文字未改，切換排序也不能被上一個慢查詢覆蓋。"""
     config, file = project
     target = config.roots[0].path / "report.sql"
     target.touch()
     started, release, finished = Event(), Event(), Event()
-    original = backend.scan_names
+    original = finder.search_index
 
-    def slow_scan(config, query, cancel, progress=None, index=None, **kwargs):
-        if kwargs.get("options", SearchOptions()).kind == "sql":
-            return original(config, query, cancel, progress, index, **kwargs)
+    def slow_scan(index, query, cancel, **kwargs):
+        if kwargs.get("options", SearchOptions()).sort == "modified":
+            return original(index, query, cancel, **kwargs)
         started.set()
         release.wait(5)
         finished.set()
-        return backend.ScanReport((Item(target.with_suffix(".docx"), False),), 1)
+        return finder.ScanReport((Item(target.with_suffix(".docx"), False),), 1)
 
-    monkeypatch.setattr(backend, "scan_names", slow_scan)
+    monkeypatch.setattr(finder, "search_index", slow_scan)
 
     async def scenario():
         app = FileFinderApp(file)
         try:
             async with app.run_test(size=(80, 30)) as pilot:
-                await wait_until(lambda: app.config is not None)
-                app.query_one(Input).value = "report"
+                await wait_until(lambda: ready(app))
+                app.query_one("#search", Input).value = "report"
                 await wait_until(started.is_set)
-                app.query_one("#kind-select", Select).value = "sql"
+                app.query_one("#sort-select", Select).value = "modified"
                 await wait_until(lambda: app.navigation.view.report is not None)
                 assert [item.path for item in app.navigation.view.items] == [target]
                 release.set()
@@ -192,8 +189,44 @@ def test_changing_filter_discards_running_result_for_same_query(project, monkeyp
     asyncio.run(scenario())
 
 
+def test_types_box_rebuilds_index_saves_and_restores(project):
+    """類型框停止輸入後才套用：重建索引、保存到 preferences.json，下次啟動自動還原。"""
+    config, file = project
+    root = config.roots[0].path
+    (root / "report.sql").touch()
+    (root / "report.docx").touch()
+    (root / "folder").mkdir()
+
+    async def scenario(expect_types):
+        app = FileFinderApp(file)
+        async with app.run_test(size=(80, 30)) as pilot:
+            await wait_until(lambda: ready(app))
+            types = app.query_one("#types", Input)
+            assert types.value == expect_types
+            if expect_types == "":
+                types.focus()
+                await pilot.press(*"sql")
+                await wait_until(lambda: app.extensions == ("sql",) and ready(app), timeout=8)
+                # 類型框有焦點時打字不會被搬到搜尋欄。
+                assert app.query_one("#search", Input).value == ""
+            app.query_one("#search", Input).value = "report"
+            await wait_until(lambda: app.navigation.view.report is not None and app.navigation.view.report.complete)
+            assert [item.name for item in app.navigation.view.items] == ["report.sql"]
+            await pilot.press("escape", "escape")
+            await wait_until(lambda: app.navigation.view.kind == "home" and bool(app.navigation.view.items))
+            app.query_one(FileList).focus()
+            await pilot.press("enter")
+            await wait_until(lambda: app.navigation.view.kind == "browse" and app.navigation.view.report is not None)
+            assert {item.name for item in app.navigation.view.items} == {"folder", "report.sql"}
+
+    asyncio.run(scenario(""))
+    saved = json.loads(file.with_name("preferences.json").read_text(encoding="utf-8"))
+    assert saved == {"extensions": ["sql"]}
+    asyncio.run(scenario("sql"))
+
+
 def test_empty_favorites_filter_does_not_claim_favorites_are_missing(project):
-    """篩選無命中時保留收藏，避免誤導使用者重新收藏。"""
+    """類型篩選後沒有符合的最愛時保留收藏，避免誤導使用者重新收藏。"""
     config, file = project
     path = config.roots[0].path / "report.docx"
     path.touch()
@@ -203,11 +236,11 @@ def test_empty_favorites_filter_does_not_claim_favorites_are_missing(project):
     async def scenario():
         app = FileFinderApp(file)
         async with app.run_test(size=(80, 30)) as pilot:
-            await wait_until(lambda: app.config is not None)
+            await wait_until(lambda: ready(app))
             await pilot.press("alt+2")
             await wait_until(lambda: len(app.navigation.view.items) == 1)
-            app.query_one("#kind-select", Select).value = "sql"
-            await wait_until(lambda: app.navigation.view.options.kind == "sql" and not app.navigation.view.items)
+            app.query_one("#types", Input).value = "sql"
+            await wait_until(lambda: app.extensions == ("sql",) and not app.navigation.view.items, timeout=8)
             assert "目前類型篩選沒有符合的最愛" in app.navigation.view.status
             assert app.favorites.contains(path)
 
@@ -227,25 +260,25 @@ def test_ui_local_scope_clear_escape_and_global_switch(project):
     async def scenario():
         app = FileFinderApp(file)
         async with app.run_test(size=(80, 30)) as pilot:
-            await wait_until(lambda: app.config is not None)
+            await wait_until(lambda: ready(app))
             assert app.query_one("#scope-select", Select).disabled
             await pilot.press("down", "enter")
             await wait_until(lambda: app.navigation.view.report is not None)
             app.query_one("#scope-select", Select).value = "current"
             await pilot.pause()
-            app.query_one(Input).value = "report"
+            app.query_one("#search", Input).value = "report"
             await wait_until(lambda: app.navigation.view.kind == "search" and app.navigation.view.report is not None)
             assert [item.name for item in app.navigation.view.items] == ["report.sql"]
             app.query_one("#scope-select", Select).value = "recursive"
             await wait_until(lambda: app.navigation.view.report is not None and len(app.navigation.view.items) == 2)
-            app.query_one(Input).value = ""
+            app.query_one("#search", Input).value = ""
             await wait_until(lambda: app.navigation.view.kind == "browse" and app.navigation.view.report is not None)
             assert app.navigation.view.directory == root
-            app.query_one(Input).value = "report"
+            app.query_one("#search", Input).value = "report"
             await wait_until(lambda: app.navigation.view.kind == "search" and app.navigation.view.report is not None)
             await pilot.press("escape")
             await wait_until(lambda: app.navigation.view.kind == "browse")
-            app.query_one(Input).value = "report"
+            app.query_one("#search", Input).value = "report"
             await wait_until(lambda: app.navigation.view.kind == "search" and app.navigation.view.report is not None)
             app.query_one("#scope-select", Select).value = "all"
             await wait_until(lambda: app.navigation.view.report is not None and len(app.navigation.view.items) == 3)
@@ -254,11 +287,11 @@ def test_ui_local_scope_clear_escape_and_global_switch(project):
     asyncio.run(scenario())
 
 
-def test_ui_filter_sort_controls_tab_isolation_and_keyboard_layout(project):
-    """下拉操作不把按鍵送進搜尋；條件在兩分頁各自保存，窄視窗可閱讀。"""
+def test_ui_sort_control_tab_isolation_and_keyboard_layout(project):
+    """下拉操作不把按鍵送進搜尋；排序在兩分頁各自保存，窄視窗仍可閱讀。"""
     config, file = project
     root = config.roots[0].path
-    for index, name in enumerate(("report-old.sql", "report-new.sql", "report.docx")):
+    for index, name in enumerate(("report-old.sql", "report-new.sql")):
         path = root / name
         path.touch()
         os.utime(path, (100 + index, 100 + index))
@@ -266,27 +299,25 @@ def test_ui_filter_sort_controls_tab_isolation_and_keyboard_layout(project):
     async def scenario():
         app = FileFinderApp(file)
         async with app.run_test(size=(80, 30)) as pilot:
-            await wait_until(lambda: app.config is not None)
-            app.query_one(Input).value = "report"
+            await wait_until(lambda: ready(app))
+            app.query_one("#search", Input).value = "report"
             await wait_until(lambda: app.navigation.view.report is not None)
-            assert await pilot.click("#kind-select SelectCurrent")
-            await pilot.press("home", "down", "down", "down", "enter")
-            await wait_until(lambda: app.navigation.view.options.kind == "sql" and app.navigation.view.report is not None)
-            assert app.query_one(Input).value == "report"
-            app.query_one("#sort-select", Select).value = "modified"
-            await wait_until(lambda: app.navigation.view.options.sort == "modified" and app.navigation.view.report is not None and app.navigation.view.items[0].name == "report-new.sql")
+            assert await pilot.click("#sort-select SelectCurrent")
+            await pilot.press("home", "down", "down", "enter")
+            await wait_until(lambda: app.navigation.view.options.sort == "modified" and app.navigation.view.report is not None
+                             and app.navigation.view.items[0].name == "report-new.sql")
+            assert app.query_one("#search", Input).value == "report"
             await pilot.press("alt+2")
             await pilot.pause()
-            assert app.query_one("#kind-select", Select).value == "all"
+            assert app.query_one("#sort-select", Select).value == "relevance"
             await pilot.press("alt+1")
             await pilot.pause()
-            assert app.query_one("#kind-select", Select).value == "sql"
             assert app.query_one("#sort-select", Select).value == "modified"
             for width, height in ((80, 30), (70, 24)):
                 await pilot.resize_terminal(width, height)
                 await pilot.pause()
-                for selector in app.query("#search-tools Select"):
-                    assert selector.region.right <= width
+                for widget in (*app.query("#search-tools Select"), app.query_one("#types", Input)):
+                    assert widget.region.right <= width
                 assert app.query_one(FileList).scrollable_content_region.height >= 4
 
     asyncio.run(scenario())

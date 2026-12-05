@@ -1,0 +1,38 @@
+/* File Finder 畫面樣式：顏色全部取自主題變數（ui/theme.py）。 */
+Screen { layout: vertical; background: $background; color: $foreground; }
+#menu-bar, #search, #search-tools, #location, #results, #help { width: 1fr; max-width: 76; }
+#menu-bar { height: 3; margin: 1 1 0 1; }
+#menu { width: 1fr; }
+#theme-select { width: 24; height: 3; margin-left: 1; border: round $border-blurred; background: $surface; }
+#theme-select:focus-within { border: round $finder-focus-border; }
+#theme-select SelectCurrent { padding: 0 1; background: $surface; color: $text-muted; }
+#menu Tab { color: $text-muted; background: $background; text-style: none; }
+#menu Tab.-active { color: $foreground; background: $panel; text-style: none; }
+#menu Tab:hover { color: $foreground; background: $block-hover-background; text-style: none; }
+#menu Underline { background: $border-blurred; }
+#menu Underline > .underline--bar { color: $finder-focus-border; background: $border-blurred; }
+#search { margin: 1 1; border: round $border-blurred; background: $surface; }
+#search:focus { border: round $finder-focus-border; background-tint: transparent; }
+#search > .input--placeholder { color: $text-muted; }
+#search-tools { height: 3; margin: 0 1; }
+#search-tools Select { width: 1fr; height: 3; border: round $border-blurred; background: $surface; }
+#search-tools Select:focus-within { border: round $finder-focus-border; }
+#search-tools SelectCurrent { padding: 0 1; }
+#types { width: 1fr; height: 3; margin: 0; border: round $border-blurred; background: $surface; }
+#types:focus { border: round $finder-focus-border; background-tint: transparent; }
+#types > .input--placeholder { color: $text-muted; }
+#location { height: auto; max-height: 3; margin: 0 1; color: $text-muted; }
+#results { height: 1fr; margin: 0 1; border: round $border-blurred; background: $surface; color: $foreground; scrollbar-size-vertical: 1; scrollbar-color: $scrollbar; scrollbar-color-hover: $scrollbar-hover; scrollbar-color-active: $scrollbar-active; scrollbar-background: $surface; scrollbar-background-hover: $surface; scrollbar-background-active: $surface; }
+#results:focus { border: round $finder-focus-border; background-tint: transparent; }
+#results > .option-list--option { padding: 0 1; color: $foreground; text-style: none; }
+#results > .option-list--option-highlighted { color: $block-cursor-foreground; background: $block-cursor-background; text-style: none; }
+#results:focus > .option-list--option-highlighted { color: $block-cursor-foreground; background: $block-cursor-background; text-style: none; }
+#results > .option-list--option-hover { background: $block-hover-background; text-style: none; }
+#results > .option-list--option-disabled { color: $text-muted; text-style: none; }
+#help { height: auto; margin: 0 1 1 1; padding: 0; border: none; background: $background; }
+#help > CollapsibleTitle { color: $text-muted; padding: 0 1; }
+#help > Contents { padding: 0; }
+#status { height: auto; max-height: 5; padding: 0 1; background: $panel; color: $foreground; }
+#keys { height: auto; padding: 0 1; color: $text-muted; }
+#error-list { border: round $border-blurred; background: $background; scrollbar-size-vertical: 1; }
+#error-list:focus { border: round $primary; background-tint: transparent; }

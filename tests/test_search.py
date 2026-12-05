@@ -1,6 +1,5 @@
 """驗證名稱搜尋、上限、取消、設定與檔案系統例外。"""
 
-from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -11,9 +10,12 @@ from types import SimpleNamespace
 
 import pytest
 
-import backend
+import finder
 import main
-from backend import Config, Favorites, Item, Root, SearchOptions, entry_item, load_config, match_rank, scan_names, search_favorites
+import finder.scanner
+from finder import Config, Favorites, Item, Root, load_config, match_rank, scan_names, search_favorites
+from finder.browse import dir_entry_item
+from finder.paths import REPARSE_POINT
 from main import RequestGate
 
 
@@ -44,7 +46,7 @@ def test_full_width_and_decomposed_names_match_in_scans_filters_and_favorites(pr
     decomposed.touch()
     wide.touch()
     assert [item.path for item in scan_names(config, "café 報告").items] == [decomposed]
-    report = scan_names(config, "abc 2026", options=SearchOptions(kind="sql"))
+    report = scan_names(config, "abc 2026 ext:sql")
     assert [item.path for item in report.items] == [wide]
     report = scan_names(config, "CAFÉ", directory=root, recursive=False)
     assert [item.path for item in report.items] == [decomposed]
@@ -53,7 +55,7 @@ def test_full_width_and_decomposed_names_match_in_scans_filters_and_favorites(pr
     assert [item.path for item in search_favorites(favorites, "ａｂｃ", Event()).items] == [wide]
     # 名稱排序也使用相同正規化，全形字母排在對應的半形字母位置。
     items = [Item(root / name, False) for name in ("c.txt", "Ｂ.txt", "a.txt")]
-    assert [item.name for item in sorted(items, key=lambda item: backend.search_key("", item, "name"))] == ["a.txt", "Ｂ.txt", "c.txt"]
+    assert [item.name for item in sorted(items, key=lambda item: finder.search_key("", item, "name"))] == ["a.txt", "Ｂ.txt", "c.txt"]
 
 
 def test_recursive_same_names_and_no_content_reads(project, monkeypatch):
@@ -109,52 +111,40 @@ def test_search_and_browse_capture_filesystem_modified_time(project):
     by_path = {item.path: item for item in report.items}
     assert by_path[file].modified_at == file.stat().st_mtime
     assert by_path[folder].modified_at == folder.stat().st_mtime
-    assert backend.browse_folder(folder).items[0].modified_at == file.stat().st_mtime
+    assert finder.browse_folder(folder).items[0].modified_at == file.stat().st_mtime
     assert Item(file, False).modified_text == "無法取得"
 
 
-def test_total_and_best_200_across_entire_scan(project):
+def test_all_matches_are_returned_without_200_limit(project):
+    """平面索引沒有 200 筆結果上限；清單只繪製可見列。"""
     config, _ = project
     root = config.roots[0].path
     for number in reversed(range(230)):
         (root / f"item{number:03}.txt").touch()
     (config.roots[2].path / "item").mkdir()
     report = scan_names(config, "item")
-    assert report.total == 231
-    assert len(report.items) == 200
+    assert report.total == len(report.items) == 231
     assert report.items[0].is_dir
-    assert report.items[-1].name == "item198.txt"
+    assert report.items[-1].name == "item229.txt"
     assert "命中總數 231" in report.status()
 
 
-def test_scan_limit_is_explicitly_incomplete(project):
+def test_cancelled_search_is_explicitly_incomplete(project, monkeypatch):
     config, _ = project
     for number in range(10):
         (config.roots[0].path / f"item{number}").touch()
-    report = scan_names(replace(config, max_scan_entries=3), "item")
-    assert report.limited and not report.complete
-    assert report.scanned == 3
-    assert "至少 3" in report.status()
-    assert "結果不完整" in report.status()
-    assert "命中總數" not in report.status()
-
-
-def test_cancellation_during_scan(project, monkeypatch):
-    config, _ = project
-    for number in range(10):
-        (config.roots[0].path / f"item{number}").touch()
+    index = finder.build_index(config)
     cancel = Event()
-    original = backend.entry_item
-    calls = []
+    monkeypatch.setattr(finder.search, "CANCEL_CHECK_EVERY", 2)
+    original = finder.search.compile_query
 
-    def stop_after_first(entry):
-        calls.append(entry.path)
+    def cancelling(text):
+        compiled = original(text)
         cancel.set()
-        return original(entry)
+        return compiled
 
-    monkeypatch.setattr(backend, "entry_item", stop_after_first)
-    report = scan_names(config, "item", cancel)
-    assert len(calls) == 1
+    monkeypatch.setattr(finder.search, "compile_query", cancelling)
+    report = scan_names(config, "item", cancel, index)
     assert report.cancelled and not report.complete
     assert "已取消" in report.status()
 
@@ -163,68 +153,20 @@ def test_pre_cancelled_scan_and_empty_query(project):
     config, _ = project
     cancel = Event()
     cancel.set()
-    assert scan_names(config, "x", cancel).cancelled
+    index = finder.build_index(config)
+    assert scan_names(config, "x", cancel, index).cancelled
     assert scan_names(config, "").total == 0
 
 
-def test_progress_counts_and_errors_cover_three_roots(project):
+def test_partial_index_is_marked_incomplete(project, monkeypatch):
+    """第一次建立索引時邊掃邊搜尋；結果標示「索引建立中」。"""
     config, _ = project
-    snapshots = []
-    for root in config.roots[:2]:
-        child = root.path / "deep"
-        child.mkdir()
-        (child / "report.txt").touch()
-    config.roots[2].path.rmdir()
-    report = scan_names(config, "report", progress=snapshots.append)
-    assert snapshots[0].scanned == snapshots[0].found == 0
-    assert snapshots[0].directory == config.roots[0].path
-    assert snapshots[-1].scanned == report.scanned == 4
-    assert snapshots[-1].found == report.total == 2
-    assert snapshots[-1].errors == len(report.errors) == 1
-    assert snapshots[-1].directory == config.roots[2].path
-    assert not report.complete
-
-
-def test_progress_is_throttled_during_fast_scan(project, monkeypatch):
-    config, _ = project
-    for number in range(50):
-        (config.roots[0].path / f"report{number}.txt").touch()
-    monkeypatch.setattr(backend, "monotonic", lambda: 10.0)
-    snapshots = []
-    report = scan_names(config, "report", progress=snapshots.append)
-    assert len(snapshots) == 2
-    assert snapshots[-1].found == report.total == 50
-    assert report == scan_names(config, "report")
-
-
-def test_progress_advances_during_scan_and_stops_after_cancel(project, monkeypatch):
-    config, _ = project
-    for number in range(20):
-        (config.roots[0].path / f"report{number}.txt").touch()
-    clock = [0.0]
-    original = backend.entry_item
-    cancel = Event()
-    snapshots = []
-
-    def slow_entry(entry):
-        clock[0] += 0.1
-        return original(entry)
-
-    def progress(snapshot):
-        assert not cancel.is_set()
-        snapshots.append(snapshot)
-        if snapshot.scanned >= 4:
-            cancel.set()
-
-    monkeypatch.setattr(backend, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(backend, "entry_item", slow_entry)
-    report = scan_names(config, "report", cancel, progress)
-    assert len(snapshots) >= 3
-    assert snapshots[0].scanned == 0
-    assert snapshots[-1].scanned >= 4
-    assert report.scanned < 20
-    assert report.cancelled
-    assert scan_names(config, "report", cancel, lambda snapshot: pytest.fail("取消後不得回報進度")).cancelled
+    (config.roots[0].path / "report.txt").touch()
+    index = finder.build_index(config)
+    monkeypatch.setattr(index, "state", lambda: finder.IndexState(1, building=True, ready=False))
+    report = scan_names(config, "report", index=index)
+    assert report.indexing and not report.complete
+    assert "索引建立中" in report.status()
 
 
 def test_generation_protects_against_old_results():
@@ -261,12 +203,13 @@ def test_unreadable_directory_keeps_other_results(project, monkeypatch, error):
             raise error
         return original(path)
 
-    monkeypatch.setattr(backend.os, "scandir", denied)
+    monkeypatch.setattr(finder.scanner.os, "scandir", denied)
     report = scan_names(config, "report")
     assert report.total == 1
-    assert not report.complete and len(report.errors) == 1
-    assert str(blocked) in report.errors[0]
-    assert "命中總數" not in report.status()
+    # 建立索引時讀不到的資料夾另外列出，不讓 C:\ 上常見的權限錯誤把每次搜尋都標成不完整。
+    assert report.complete and len(report.index_errors) == 1
+    assert str(blocked) in report.index_errors[0]
+    assert "無法讀取" in report.status()
 
 
 def test_missing_root_does_not_abort_scan(project):
@@ -274,7 +217,7 @@ def test_missing_root_does_not_abort_scan(project):
     config.roots[0].path.rmdir()
     (config.roots[1].path / "report.txt").touch()
     report = scan_names(config, "report")
-    assert report.total == 1 and report.errors
+    assert report.total == 1 and report.index_errors
 
 
 def test_reparse_point_is_excluded():
@@ -283,12 +226,12 @@ def test_reparse_point_is_excluded():
 
         def stat(self, follow_symlinks):
             assert not follow_symlinks
-            return SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=backend.REPARSE_POINT)
+            return SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=REPARSE_POINT)
 
         def is_symlink(self):
             return False
 
-    assert entry_item(FakeEntry()) is None
+    assert dir_entry_item(FakeEntry()) is None
 
 
 @pytest.mark.skipif(os.name != "nt", reason="此案例驗證 Windows junction")
@@ -302,7 +245,6 @@ def test_real_windows_junction_does_not_recurse(project):
     report = scan_names(config, "report")
     assert report.total == 1
     assert report.skipped_links == 1
-    assert report.scanned == 2
 
 
 @pytest.mark.parametrize("roots", [[], [{"path": "relative"}] * 3, [{"path": ""}] * 3, [None] * 3])
@@ -313,14 +255,23 @@ def test_invalid_config_shape(tmp_path, roots):
         load_config(file)
 
 
-@pytest.mark.parametrize("limit", [0, -1, True, "100"])
-def test_invalid_scan_limit(project, limit):
+@pytest.mark.parametrize("field,value", [("refresh_minutes", -1), ("refresh_minutes", True), ("refresh_minutes", "10"),
+                                         ("refresh_minutes", 99999), ("extensions", "sql"), ("excludes", [1])])
+def test_invalid_index_settings(project, field, value):
     _, file = project
     data = json.loads(file.read_text(encoding="utf-8"))
-    data["max_scan_entries"] = limit
+    data[field] = value
     file.write_text(json.dumps(data), encoding="utf-8")
-    with pytest.raises(ValueError, match="max_scan_entries"):
+    with pytest.raises(ValueError, match=field):
         load_config(file)
+
+
+def test_old_scan_limit_setting_is_ignored(project):
+    _, file = project
+    data = json.loads(file.read_text(encoding="utf-8"))
+    data["max_scan_entries"] = 3
+    file.write_text(json.dumps(data), encoding="utf-8")
+    assert load_config(file).refresh_minutes == 10
 
 
 def test_config_valid_missing_and_malformed(project, tmp_path):
@@ -335,7 +286,7 @@ def test_config_valid_missing_and_malformed(project, tmp_path):
 
 def test_check_cli_does_not_scan_recursively(project, monkeypatch, capsys):
     config, file = project
-    monkeypatch.setattr(backend, "scan_names", lambda *args: pytest.fail("設定驗證不得遞迴掃描"))
+    monkeypatch.setattr(finder.scanner, "scan", lambda *args: pytest.fail("設定驗證不得遞迴掃描"))
     monkeypatch.setattr(main.sys, "argv", ["main.py", "--config", str(file), "--check"])
     assert main.main() == 0
     assert "可讀取" in capsys.readouterr().out
@@ -348,7 +299,7 @@ def test_favorites_do_not_expand_search_scope(project, tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "secret_report.txt").touch()
-    store = backend.Favorites(tmp_path / "favorites.json")
+    store = finder.Favorites(tmp_path / "favorites.json")
     store.toggle(outside)
     assert scan_names(config, "report").total == 0
 
@@ -356,8 +307,8 @@ def test_favorites_do_not_expand_search_scope(project, tmp_path):
 def test_backend_loads_without_third_party_packages():
     """停用 site-packages 後仍能載入後端，確保後端沒有依賴 Textual。"""
     result = subprocess.run(
-        [main.sys.executable, "-S", "-c", "import backend; assert backend.match_rank('契變 2026', '2026_契變.xlsx') is not None"],
-        cwd=Path(backend.__file__).parent,
+        [main.sys.executable, "-S", "-c", "import finder; assert finder.match_rank('契變 2026', '2026_契變.xlsx') is not None"],
+        cwd=Path(finder.__file__).parent.parent,
         capture_output=True,
         text=True,
     )

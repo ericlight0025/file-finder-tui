@@ -9,9 +9,10 @@ import pytest
 from textual import events
 from textual.widgets import Input, OptionList, Static, Tabs
 
-import backend
-import main
-from backend import Config, Favorites, Item, Root, ScanReport, SearchProgress, browse_folder
+import finder
+import finder.browse
+import ui.app
+from finder import Favorites, Item, ScanReport, browse_folder
 from main import ConfirmOpen, ErrorDetails, FileFinderApp, IOResult, Navigation, View
 
 
@@ -54,7 +55,7 @@ def test_browse_io_failure_is_clear(tmp_path, monkeypatch, error):
     def denied(path):
         raise error
 
-    monkeypatch.setattr(backend.os, "scandir", denied)
+    monkeypatch.setattr(finder.browse.os, "scandir", denied)
     report = browse_folder(tmp_path)
     assert report.errors and not report.complete
     assert str(tmp_path) in FileFinderApp.browse_status(report)
@@ -117,7 +118,7 @@ def test_tui_search_enter_back_escape_and_input_backspace(project):
     async def scenario():
         app = FileFinderApp(file, opener=lambda path: None)
         async with app.run_test(size=(110, 40)) as pilot:
-            await wait_until(lambda: app.config is not None)
+            await wait_until(lambda: app.config is not None and app.index.state().ready and not app.indexing)
             app.query_one(Input).value = "report"
             await wait_until(lambda: app.navigation.view.report is not None)
             assert app.navigation.view.items[0].path == deep
@@ -149,11 +150,11 @@ def test_tui_search_enter_back_escape_and_input_backspace(project):
 
 
 def test_tui_debounce_responsiveness_and_stale_result_guard(project, monkeypatch):
-    _, file = project
+    config, file = project
     started, release, old_cancelled = Event(), Event(), Event()
     calls = []
 
-    def slow_scan(config, query, cancel, progress=None, index=None):
+    def slow_scan(index, query, cancel, **kwargs):
         calls.append(query)
         if query == "old":
             started.set()
@@ -163,13 +164,13 @@ def test_tui_debounce_responsiveness_and_stale_result_guard(project, monkeypatch
             return ScanReport((Item(config.roots[0].path / "OLD.txt", False),), 1)
         return ScanReport((Item(config.roots[0].path / "NEW.txt", False),), 1)
 
-    monkeypatch.setattr(backend, "scan_names", slow_scan)
+    monkeypatch.setattr(finder, "search_index", slow_scan)
 
     async def scenario():
         app = FileFinderApp(file)
         try:
             async with app.run_test(size=(110, 40)) as pilot:
-                await wait_until(lambda: app.config is not None)
+                await wait_until(lambda: app.config is not None and app.index.state().ready and not app.indexing)
                 search = app.query_one(Input)
                 search.value = "o"
                 await asyncio.sleep(0.04)
@@ -200,93 +201,70 @@ def test_tui_debounce_responsiveness_and_stale_result_guard(project, monkeypatch
     asyncio.run(scenario())
 
 
-def test_live_progress_elapsed_time_stale_messages_and_final_status(project, monkeypatch):
+def test_elapsed_time_while_searching_and_stale_result_guard(project, monkeypatch):
+    """搜尋期間底部顯示耗時；舊條件的結果不能覆蓋新條件。"""
     config, file = project
-    old_started, new_started = Event(), Event()
-    release_old, release_new = Event(), Event()
-    callbacks = {}
+    old_started, release_old = Event(), Event()
 
-    def controlled_scan(config, query, cancel, progress, index=None):
-        callbacks[query] = progress
+    def controlled_scan(index, query, cancel, **kwargs):
         if query == "old":
-            progress(SearchProgress(3, 2, config.roots[0].path, 1))
             old_started.set()
             release_old.wait(5)
-            progress(SearchProgress(999, 999, config.roots[0].path))
             return ScanReport(total=999)
-        progress(SearchProgress(8, 4, config.roots[1].path))
-        new_started.set()
-        release_new.wait(5)
         return ScanReport((Item(config.roots[1].path / "new.txt", False),), total=4, scanned=8)
 
-    monkeypatch.setattr(backend, "scan_names", controlled_scan)
+    monkeypatch.setattr(finder, "search_index", controlled_scan)
 
     async def scenario():
         app = FileFinderApp(file)
         try:
             async with app.run_test(size=(110, 40)) as pilot:
-                await wait_until(lambda: app.config is not None)
+                await wait_until(lambda: app.config is not None and app.index.state().ready and not app.indexing)
                 app.query_one(Input).value = "old"
-                await wait_until(lambda: old_started.is_set() and app.navigation.view.progress is not None and app.navigation.view.progress.scanned == 3)
-                old_generation = app.gate.generation
+                await wait_until(old_started.is_set)
+                await wait_until(lambda: "正在搜尋" in app.navigation.view.status)
                 status = app.navigation.view.status
-                assert "已掃描 3" in status and "至少 2" in status
-                assert "尚未完成" in status and "命中總數" not in status
-                assert str(config.roots[0].path) in status
-                assert "讀取錯誤 1" in status
+                assert "耗時" in status and "命中總數" not in status
                 await asyncio.sleep(0.25)
                 assert app.navigation.view.status != status
+                old_generation = app.gate.generation
                 await pilot.press("ctrl+l")
                 assert isinstance(app.focused, Input)
                 app.query_one(Input).value = "new"
-                await wait_until(lambda: new_started.is_set() and app.navigation.view.progress.found == 4)
-                release_old.set()
-                app.post_message(IOResult(old_generation, "progress", SearchProgress(999, 999)))
-                await pilot.pause()
-                assert app.navigation.view.progress.found == 4
-                assert "999" not in app.navigation.view.status
-                release_new.set()
                 await wait_until(lambda: app.navigation.view.report is not None)
-                finished = app.navigation.view.status
-                assert "命中總數 4" in finished
-                callbacks["new"](SearchProgress(999, 999))
-                await asyncio.sleep(0.25)
+                release_old.set()
+                app.post_message(IOResult(old_generation, "search", ScanReport(total=999)))
                 await pilot.pause()
-                assert app.navigation.view.status == finished
+                finished = app.navigation.view.status
+                assert "命中總數 4" in finished and "999" not in finished
                 assert app.navigation.view.items[0].name == "new.txt"
                 await pilot.press("escape")
                 await wait_until(lambda: app.navigation.view.kind == "home" and bool(app.navigation.view.items))
-                callbacks["new"](SearchProgress(999, 999))
-                await pilot.pause()
-                assert app.navigation.view.kind == "home"
                 assert "999" not in app.navigation.view.status
         finally:
             release_old.set()
-            release_new.set()
 
     asyncio.run(scenario())
 
 
-def test_escape_during_progress_keeps_homepage(project, monkeypatch):
+def test_escape_during_slow_search_keeps_homepage(project, monkeypatch):
     _, file = project
     started, release = Event(), Event()
 
-    def controlled_scan(config, query, cancel, progress, index=None):
-        progress(SearchProgress(3, 2, config.roots[0].path))
+    def controlled_scan(index, query, cancel, **kwargs):
         started.set()
         release.wait(5)
-        progress(SearchProgress(999, 999))
         return ScanReport(total=999, cancelled=cancel.is_set())
 
-    monkeypatch.setattr(backend, "scan_names", controlled_scan)
+    monkeypatch.setattr(finder, "search_index", controlled_scan)
 
     async def scenario():
         app = FileFinderApp(file)
         try:
             async with app.run_test(size=(110, 40)) as pilot:
-                await wait_until(lambda: app.config is not None)
+                await wait_until(lambda: app.config is not None and app.index.state().ready and not app.indexing)
                 app.query_one(Input).value = "report"
-                await wait_until(lambda: started.is_set() and app.navigation.view.progress is not None)
+                await wait_until(started.is_set)
                 await pilot.press("escape")
                 await wait_until(lambda: app.navigation.view.kind == "home" and bool(app.navigation.view.items))
                 release.set()
@@ -310,7 +288,7 @@ def test_tui_favorites_focus_persistence_and_return_home(project):
     async def scenario():
         app = FileFinderApp(file)
         async with app.run_test(size=(110, 40)) as pilot:
-            await wait_until(lambda: app.config is not None)
+            await wait_until(lambda: app.config is not None and app.index.state().ready and not app.indexing)
             assert [item.path for item in app.navigation.view.items] == [root.path for root in config.roots]
             await pilot.press("alt+2")
             await wait_until(lambda: app.active_menu == "favorites" and bool(app.navigation.view.items))
@@ -349,7 +327,7 @@ def test_tui_executable_confirmation_and_normal_open(project):
     async def scenario():
         app = FileFinderApp(file, opener=opened.append)
         async with app.run_test(size=(110, 40)) as pilot:
-            await wait_until(lambda: app.config is not None)
+            await wait_until(lambda: app.config is not None and app.index.state().ready and not app.indexing)
             app.navigation.enter(root)
             app.navigation.view.items = browse_folder(root).items
             app.render_view()
@@ -388,7 +366,7 @@ def test_home_hides_header_and_config_path(project, monkeypatch):
     async def scenario():
         app = FileFinderApp(Path("config.json"))
         async with app.run_test(size=(110, 40)):
-            await wait_until(lambda: app.config is not None)
+            await wait_until(lambda: app.config is not None and app.index.state().ready and not app.indexing)
             assert app.config_path == file
             assert not app.query("#title")
             assert not app.query_one("#location", Static).display
@@ -407,7 +385,7 @@ def test_all_errors_modal_preserves_navigation_and_favorites(project, kind):
     async def scenario():
         app = FileFinderApp(file, opener=opened.append)
         async with app.run_test(size=(110, 40)) as pilot:
-            await wait_until(lambda: app.config is not None)
+            await wait_until(lambda: app.config is not None and app.index.state().ready and not app.indexing)
             app.navigation.enter(config.roots[0].path)
             view = app.navigation.view
             view.kind = kind
@@ -468,7 +446,7 @@ def test_tui_mouse_single_click_selects_and_double_click_enters_folder(project):
     async def scenario():
         app = FileFinderApp(file)
         async with app.run_test(size=(110, 40)) as pilot:
-            await wait_until(lambda: app.config is not None)
+            await wait_until(lambda: app.config is not None and app.index.state().ready and not app.indexing)
             await pilot.pause()
             # 根目錄直接列在資料夾分頁，每個項目顯示名稱、更新時間與路徑。
             clicked = await pilot.click("#results", offset=(5, 1))
@@ -489,13 +467,13 @@ def test_startup_input_and_escape_do_not_cancel_initialization(project, monkeypa
     config, file = project
     (config.roots[0].path / "report.txt").touch()
     release = Event()
-    original = backend.load_config
+    original = finder.load_config
 
     def delayed(path):
         release.wait(5)
         return original(path)
 
-    monkeypatch.setattr(backend, "load_config", delayed)
+    monkeypatch.setattr(finder, "load_config", delayed)
 
     async def scenario():
         app = FileFinderApp(file)
@@ -504,7 +482,7 @@ def test_startup_input_and_escape_do_not_cancel_initialization(project, monkeypa
                 await pilot.press("escape")
                 app.query_one(Input).value = "report"
                 release.set()
-                await wait_until(lambda: app.navigation.view.report is not None)
+                await wait_until(lambda: app.navigation.view.report is not None and app.navigation.view.report.complete)
                 assert app.navigation.view.items[0].name == "report.txt"
                 await pilot.press("down")
                 assert isinstance(app.focused, OptionList)
@@ -514,8 +492,8 @@ def test_startup_input_and_escape_do_not_cancel_initialization(project, monkeypa
     asyncio.run(scenario())
 
 
-def test_tui_returns_to_cached_folder_and_sees_new_children(project):
-    """返回已掃描資料夾時核對目錄本身；新增項目不需 F5，未變動時 F5 仍重用快取。"""
+def test_tui_returns_to_folder_and_sees_new_children(project):
+    """資料夾瀏覽直接讀磁碟，返回時立即看到新增項目；F5 同時重掃索引，之後搜尋得到。"""
     config, file = project
     root = config.roots[0].path
     child = root / "child"
@@ -524,7 +502,7 @@ def test_tui_returns_to_cached_folder_and_sees_new_children(project):
     async def scenario():
         app = FileFinderApp(file)
         async with app.run_test(size=(110, 40)) as pilot:
-            await wait_until(lambda: app.config is not None)
+            await wait_until(lambda: app.config is not None and app.index.state().ready and not app.indexing)
             results = app.query_one(OptionList)
             results.focus()
             await pilot.press("enter")
@@ -535,11 +513,11 @@ def test_tui_returns_to_cached_folder_and_sees_new_children(project):
             await pilot.press("backspace")
             await wait_until(lambda: app.navigation.view.directory == root and app.navigation.view.report is not None)
             assert any(item.name == "new.txt" for item in app.navigation.view.items)
-            assert app.navigation.view.report.read_directories == 1
+            assert finder.scan_names(app.config, "new", index=app.index).total == 0
             await pilot.press("f5")
-            await wait_until(lambda: app.navigation.view.report is not None)
+            await wait_until(lambda: app.navigation.view.report is not None and not app.index.state().building
+                             and finder.scan_names(app.config, "new", index=app.index).total == 1)
             assert any(item.name == "new.txt" for item in app.navigation.view.items)
-            assert app.navigation.view.report.cached_directories == 1
 
     asyncio.run(scenario())
 
@@ -555,7 +533,7 @@ def test_tui_open_failure_and_file_favorite_persistence(project):
     async def scenario():
         app = FileFinderApp(file, opener=failed_open)
         async with app.run_test(size=(110, 40)) as pilot:
-            await wait_until(lambda: app.config is not None)
+            await wait_until(lambda: app.config is not None and app.index.state().ready and not app.indexing)
             app.query_one(OptionList).focus()
             await pilot.press("enter")
             await wait_until(lambda: app.navigation.view.report is not None)
@@ -579,7 +557,7 @@ def test_tui_invalid_root_and_invalid_favorite_are_retained(project):
     async def scenario():
         app = FileFinderApp(file)
         async with app.run_test(size=(110, 40)) as pilot:
-            await wait_until(lambda: app.config is not None)
+            await wait_until(lambda: app.config is not None and app.index.state().ready and not app.indexing)
             assert app.favorites.paths == [lost]
             assert app.navigation.view.items[0].error
             assert "無法讀取" in app.navigation.view.status
@@ -608,7 +586,7 @@ def test_tui_type_and_paste_from_list_or_menu(project):
     async def scenario():
         app = FileFinderApp(file)
         async with app.run_test(size=(100, 30)) as pilot:
-            await wait_until(lambda: app.config is not None)
+            await wait_until(lambda: app.config is not None and app.index.state().ready and not app.indexing)
             app.query_one(OptionList).focus()
             await pilot.press("f", "i", "l", "e", "space", "r", "e", "p", "o", "r", "t")
             assert app.query_one(Input).value == "file report"
@@ -638,22 +616,22 @@ def test_tabs_keep_separate_search_history_and_ignore_old_results(project, monke
     folder.mkdir()
     started, release = Event(), Event()
     Favorites(file.with_name("favorites.json")).toggle(folder)
-    original = backend.scan_names
+    original = finder.search_index
 
-    def controlled_scan(config, query, cancel, progress=None, index=None):
+    def controlled_scan(index, query, cancel, **kwargs):
         if query == "old":
             started.set()
             release.wait(5)
             return ScanReport((Item(config.roots[0].path / "OLD.txt", False),), 1)
-        return original(config, query, cancel, progress, index)
+        return original(index, query, cancel, **kwargs)
 
-    monkeypatch.setattr(backend, "scan_names", controlled_scan)
+    monkeypatch.setattr(finder, "search_index", controlled_scan)
 
     async def scenario():
         app = FileFinderApp(file)
         try:
             async with app.run_test(size=(110, 40)) as pilot:
-                await wait_until(lambda: app.config is not None)
+                await wait_until(lambda: app.config is not None and app.index.state().ready and not app.indexing)
                 app.query_one(Input).value = "old"
                 await wait_until(started.is_set)
                 old_generation = app.gate.generation
@@ -708,7 +686,7 @@ def test_favorites_tab_filters_saved_names_opens_file_and_removes_match(project)
     async def scenario():
         app = FileFinderApp(file, opener=opened.append)
         async with app.run_test(size=(110, 40)) as pilot:
-            await wait_until(lambda: app.config is not None)
+            await wait_until(lambda: app.config is not None and app.index.state().ready and not app.indexing)
             await pilot.press("alt+2")
             await wait_until(lambda: len(app.navigation.view.items) == 3)
             assert app.navigation.view.items[0].path == folder
@@ -746,7 +724,7 @@ def test_click_favorites_then_down_focuses_file_list(project):
     async def scenario():
         app = FileFinderApp(file)
         async with app.run_test(size=(110, 40)) as pilot:
-            await wait_until(lambda: app.config is not None)
+            await wait_until(lambda: app.config is not None and app.index.state().ready and not app.indexing)
             await pilot.click("#favorites")
             await wait_until(lambda: app.active_menu == "favorites" and len(app.navigation.view.items) == 2)
             await pilot.press("down")
@@ -773,12 +751,12 @@ def test_escape_returns_one_level_and_double_escape_returns_tab_home(project, mo
     second.mkdir(parents=True)
     Favorites(file.with_name("favorites.json")).toggle(root)
     clock = [10.0]
-    monkeypatch.setattr(main, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(ui.app, "monotonic", lambda: clock[0])
 
     async def scenario():
         app = FileFinderApp(file)
         async with app.run_test(size=(110, 40)) as pilot:
-            await wait_until(lambda: app.config is not None)
+            await wait_until(lambda: app.config is not None and app.index.state().ready and not app.indexing)
             if menu == "favorites":
                 await pilot.click("#favorites")
                 await wait_until(lambda: app.active_menu == menu and bool(app.navigation.view.items))
@@ -820,12 +798,12 @@ def test_escape_restores_search_and_intervening_key_cancels_double_escape(projec
     child = parent / "child"
     child.mkdir(parents=True)
     clock = [10.0]
-    monkeypatch.setattr(main, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(ui.app, "monotonic", lambda: clock[0])
 
     async def scenario():
         app = FileFinderApp(file)
         async with app.run_test(size=(110, 40)) as pilot:
-            await wait_until(lambda: app.config is not None)
+            await wait_until(lambda: app.config is not None and app.index.state().ready and not app.indexing)
             app.query_one(Input).value = "report"
             await wait_until(lambda: app.navigation.view.report is not None)
             await pilot.press("down", "enter")
@@ -858,7 +836,7 @@ def test_folder_path_only_in_header_and_search_paths_still_distinguish_names(pro
     async def scenario():
         app = FileFinderApp(file)
         async with app.run_test(size=(110, 40)) as pilot:
-            await wait_until(lambda: app.config is not None)
+            await wait_until(lambda: app.config is not None and app.index.state().ready and not app.indexing)
             await pilot.press("down", "enter")
             await wait_until(lambda: app.navigation.view.kind == "browse" and app.navigation.view.report is not None)
             root = config.roots[0].path
