@@ -14,6 +14,48 @@
 | **搜尋語法：`ext:sql 契變` 只看 SQL** | **資料夾瀏覽：路徑只在上方** |
 | ![搜尋語法](docs/screenshots/syntax.png) | ![資料夾瀏覽](docs/screenshots/browse.png) |
 
+## 分支與版本
+
+| 分支 | 內容 |
+| --- | --- |
+| `main` | 目前版本（2026-12-05 起）：原介面＋平面索引。日常使用與更新都用這個分支 |
+| `legacy-main` | 改版前的最後一版（`0c20d4d`，PR #8 合併後）：目錄快取、200 筆結果上限、類型選單。只保留參考，不再更新 |
+| `hybrid-flat-index` | 開發新版時用的分支，內容已併入 `main`，可忽略 |
+| `codex/*`、`fix/*` | 舊版各次 PR 的開發分支，均已合併，只是歷史紀錄 |
+
+`main` 是由 `legacy-main` 直接往前接上新版，沒有改寫歷史，所以兩者的共同歷史完全相同。
+
+### 日常更新
+
+```powershell
+Set-Location 'C:\path\to\file-finder-tui'
+git pull
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+`config.json`、`favorites.json`、`preferences.json` 與索引快取都被 `.gitignore` 排除，`git pull` 不會覆蓋，也不會被提交。
+
+### 從舊版升級
+
+1. 原本的 `config.json`、`favorites.json` 可以直接沿用。`max_scan_entries` 已不使用，保留也不會出錯；可另外加上 `extensions`、`excludes`、`refresh_minutes`（說明見「安裝與設定」）。
+2. 舊的目錄快取 `.file-finder-index.sqlite3` 不再使用，可以刪除；新版會在第一次啟動時於背景建立 `.file-finder-flat-index.sqlite3`。
+3. 「類型」從下拉選單改為可輸入的欄位，畫面上的值會存到 `preferences.json`，優先於 `config.json` 的 `extensions`。
+4. F5／Ctrl+F5 的意思改為「立即重掃」／「清除快取重建」；新增 Ctrl+K 複製路徑。其他按鍵與舊版相同。
+
+### 需要舊版時
+
+舊版資料夾若還在追蹤 `main`，執行 `git pull` 會變成新版。要留在舊版，請改用 `legacy-main`：
+
+```powershell
+git switch -c legacy-main --track origin/legacy-main
+```
+
+或另外 clone 一份：`git clone -b legacy-main https://github.com/ericlight0025/file-finder-tui.git file_finder_tui_legacy`。
+
+### 提交注意
+
+本 repo 是公開的。提交前請確認 `git config user.email` 是 GitHub 的 noreply 信箱，截圖只用假資料，不要提交個人設定、收藏或索引檔。
+
 ## 實作方式與範圍
 
 程式切成「不依賴介面的 `finder/` 套件」與「Textual 介面的 `ui/` 套件」，每個模組只負責一件事：
