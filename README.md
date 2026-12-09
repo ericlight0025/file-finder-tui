@@ -1,5 +1,14 @@
 # file_finder_tui
 
+![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)
+![TUI Textual](https://img.shields.io/badge/TUI-Textual-5A4FCF)
+![索引 SQLite](https://img.shields.io/badge/%E7%B4%A2%E5%BC%95-SQLite-003B57?logo=sqlite&logoColor=white)
+![測試 pytest](https://img.shields.io/badge/%E6%B8%AC%E8%A9%A6-pytest-0A9EDC?logo=pytest&logoColor=white)
+![Windows 10 | 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?logo=windows&logoColor=white)
+![License MIT](https://img.shields.io/badge/License-MIT-yellow)
+
+**技術標籤：** `Python 3.12+` `Textual` `Rich` `SQLite 平面索引` `背景執行緒掃描` `多關鍵字搜尋` `ext: 搜尋語法` `JSON 設定` `pytest` `Windows 10/11` `Windows Terminal` `MIT`
+
 極簡 Windows 檔名搜尋與資料夾瀏覽工具。使用 Python 3.12 以上與 Textual，執行時只有 Textual 一項直接第三方依賴。搜尋設定的根目錄（可以是整個 `C:\`），不讀取檔案內容。
 
 `hybrid-flat-index` 分支保留原本的 Textual 介面、分頁與全部鍵盤操作，索引改用「平面索引」：啟動時在背景把根目錄下的所有資料夾與符合「類型」的檔案名稱讀入記憶體，之後每次打字只比對記憶體，不再逐一讀取資料夾。索引以 SQLite 保存在設定檔旁的 `.file-finder-flat-index.sqlite3`，重開程式立即可用，再於背景重新掃描。收藏寫入 `favorites.json`，類型欄寫入 `preferences.json`，三者都在設定檔旁。
