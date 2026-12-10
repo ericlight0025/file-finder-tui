@@ -13,6 +13,7 @@
     browse       直接讀取單一資料夾
     favorites    我的最愛
     home         分頁首頁項目
+    history      搜尋歷史（最近 10 筆）
     actions      開檔、開所在資料夾、複製路徑
 """
 
@@ -20,6 +21,7 @@ from .actions import copy_path, open_containing_folder, open_file
 from .browse import browse_folder, dir_entry_item, path_item
 from .config import Config, Preferences, Root, load_config, normalize_extensions
 from .favorites import Favorites, list_favorites, search_favorites
+from .history import MAX_HISTORY, add_query, normalize_history, remove_query
 from .home import list_home_items
 from .index import FlatIndex, IndexState
 from .index_store import IndexStore
@@ -44,6 +46,10 @@ __all__ = [
     "Favorites",
     "list_favorites",
     "search_favorites",
+    "MAX_HISTORY",
+    "add_query",
+    "normalize_history",
+    "remove_query",
     "list_home_items",
     "FlatIndex",
     "IndexState",

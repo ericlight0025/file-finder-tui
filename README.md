@@ -22,6 +22,8 @@
 | ![首頁](docs/screenshots/home.png) | ![搜尋](docs/screenshots/search.png) |
 | **搜尋語法：`ext:sql 契變` 只看 SQL** | **資料夾瀏覽：路徑只在上方** |
 | ![搜尋語法](docs/screenshots/syntax.png) | ![資料夾瀏覽](docs/screenshots/browse.png) |
+| **最近搜尋：Ctrl+R 叫出最近 10 筆** | |
+| ![最近搜尋](docs/screenshots/history.png) | |
 
 ## 分支與版本
 
@@ -49,7 +51,7 @@ git pull
 1. 原本的 `config.json`、`favorites.json` 可以直接沿用。`max_scan_entries` 已不使用，保留也不會出錯；可另外加上 `extensions`、`excludes`、`refresh_minutes`（說明見「安裝與設定」）。
 2. 舊的目錄快取 `.file-finder-index.sqlite3` 不再使用，可以刪除；新版會在第一次啟動時於背景建立 `.file-finder-flat-index.sqlite3`。
 3. 「類型」從下拉選單改為可輸入的欄位，畫面上的值會存到 `preferences.json`，優先於 `config.json` 的 `extensions`。
-4. F5／Ctrl+F5 的意思改為「立即重掃」／「清除快取重建」；新增 Ctrl+K 複製路徑。其他按鍵與舊版相同。
+4. F5／Ctrl+F5 的意思改為「立即重掃」／「清除快取重建」；新增 Ctrl+K 複製路徑、Ctrl+R 最近搜尋。其他按鍵與舊版相同。
 
 ### 需要舊版時
 
@@ -72,7 +74,8 @@ git switch -c legacy-main --track origin/legacy-main
 | 檔案 | 職責 |
 | --- | --- |
 | `main.py` | 命令列入口（`--config`、`--check`），建立並啟動 App |
-| `finder/config.py` | 讀取與驗證 `config.json`；`preferences.json` 類型欄的讀寫 |
+| `finder/config.py` | 讀取與驗證 `config.json`；`preferences.json`（類型欄與搜尋歷史）的讀寫 |
+| `finder/history.py` | 搜尋歷史規則：最多 10 筆、最新在前、去重、過濾無效查詢 |
 | `finder/scanner.py` | 遞迴掃描根目錄，套用類型與排除規則，略過連結／reparse point |
 | `finder/index_store.py` | 索引的 SQLite 保存與載入（JSON 分塊、版本與內容驗證、原子取代） |
 | `finder/index.py` | 記憶體中的平面索引：載入快取、背景重建、完成後一次替換 |
@@ -85,6 +88,7 @@ git switch -c legacy-main --track origin/legacy-main
 | `ui/app.py`／`ui/app.tcss` | 主畫面組成、鍵盤綁定、搜尋與瀏覽流程；版面配色 |
 | `ui/index_control.py` | 索引背景工作、F5／Ctrl+F5、定期重掃、類型欄套用 |
 | `ui/item_actions.py` | 開啟、所在資料夾、複製路徑、收藏等項目操作 |
+| `ui/search_history.py` | 何時記錄查詢、Ctrl+R 最近搜尋清單、背景保存歷史 |
 | `ui/navigation.py`／`ui/widgets.py`／`ui/status.py`／`ui/theme.py` | 瀏覽歷史與請求序號、清單與對話框元件、狀態列文字、主題 |
 | `launch.py`／`start_file_finder.bat` | 使用專用虛擬環境、受信任的系統程式路徑，開啟 80 欄 × 30 列的彩色終端視窗 |
 
@@ -115,10 +119,11 @@ git switch -c legacy-main --track origin/legacy-main
 - **資料夾瀏覽**：進入資料夾時直接讀取該資料夾，顯示所有子資料夾與符合類型的檔案，因此看到的是當下內容。資料夾內的完整路徑只顯示在上方。
 - 「資料夾」與「我的最愛」使用獨立分頁，各自保留查詢文字、選取位置及瀏覽歷史。最愛分頁只篩選已收藏的名稱，不遞迴搜尋收藏資料夾內未收藏的項目。
 - 清單或分頁取得焦點時，直接打字或貼上便會聚焦搜尋欄並輸入；收藏使用 `Ctrl+F`，因此 `f` 可以正常輸入。
+- **搜尋歷史**：保留最近 10 筆查詢，最新的在最上面；相同查詢（不分大小寫與全形半形）只留一筆並移到最前面。停止輸入 2 秒後，或從搜尋結果移到清單、開啟、複製路徑、開啟所在資料夾時才記錄，打字中途的半個關鍵字與按 Esc 放棄的查詢不會記錄。`Ctrl+R` 叫出清單，`Enter` 套用並立即搜尋、`Delete` 刪除該筆、`Esc` 關閉。歷史存在 `preferences.json`，重開程式仍保留；兩個分頁共用同一份歷史。
 - 更新、重新掃描或條件重查後，以完整路徑重新定位原選取項目；原項目消失時改選第一筆並顯示提示。
 - 索引的讀取錯誤（例如 `C:\` 下沒有權限的系統資料夾）另外計數，狀態列附註「索引時有 N 個位置無法讀取」，不會讓每次搜尋都標示不完整。`Ctrl+E` 查看目前畫面的讀取錯誤。
 - 滑鼠單擊只選取；雙擊或 Enter 才開啟／進入，開啟檔案前一律確認，預設焦點在「取消」。`Ctrl+O` 用 Windows 開啟所在資料夾，`Ctrl+K` 複製選取項目的完整路徑。
-- 收藏與類型偏好以同目錄暫存檔、`flush`、`fsync`、`os.replace` 原子保存；索引快取在單一 SQLite 交易內整份替換。寫入失敗時都保留原檔。
+- 收藏、類型偏好與搜尋歷史以同目錄暫存檔、`flush`、`fsync`、`os.replace` 原子保存；索引快取在單一 SQLite 交易內整份替換。寫入失敗時都保留原檔。
 - 名稱、路徑與錯誤中的終端控制碼及 Unicode 方向控制字元以 `\xNN`／`\uNNNN` 顯示，不改動實際檔案路徑。設定、收藏與偏好 JSON 的讀取上限為 2 MiB。
 
 ## 已知限制與風險
@@ -222,6 +227,7 @@ Set-Location 'C:\path\to\file-finder-tui'
 | `Ctrl+F5` | 刪除本程式的索引快取並完整重建；只清除快取，不刪除任何搜尋檔案。對話框內不操作主畫面 |
 | `Ctrl+O` | 清單有焦點時用 Windows 開啟選取項目的父資料夾 |
 | `Ctrl+K` | 清單有焦點時複製選取項目的完整路徑；在搜尋欄中維持「刪除到行尾」 |
+| `Ctrl+R` | 開啟「最近搜尋」（最多 10 筆）：`↑↓` 選取、`Enter` 套用、`Delete` 刪除、`Esc` 關閉 |
 | `Home`／`End`／`PageUp`／`PageDown` | 清單首尾／換頁移動，全部資料夾子項目皆可走訪 |
 | `Backspace` | 清單中返回前一個瀏覽畫面；輸入欄位中正常刪字 |
 | `Alt+←`／`Alt+→` | 搜尋欄位或清單取得焦點時返回／前進；對話框內不切換瀏覽歷史 |
@@ -272,9 +278,10 @@ Set-Location 'C:\path\to\file-finder-tui'
 | `test_navigation.py` | 原有的全部鍵盤與滑鼠操作：分頁、Esc／連按 Esc、Alt+←／→、Backspace、直接打字、雙擊確認、Ctrl+E、搜尋防抖與過期結果 |
 | `test_optimized_ui.py` | F5 立即重掃、Ctrl+F5 清除重建、重開程式由快取啟動、定期重掃、類型欄保存與套用、Ctrl+K 複製路徑（UTF-16 中文路徑）、20,001 筆清單只繪製可見列且可走到最後一筆 |
 | `test_favorites.py`／`test_security.py` | 收藏原子保存與失敗保留、終端控制字元轉義、直接連結與父路徑 reparse、異常 JSON 與超限保存 |
+| `test_history.py` | 搜尋歷史：10 筆上限、最新在前、去重（含全形半形）、過濾空白／過長／控制字元、保存與還原、格式錯誤只略過歷史；介面上停止輸入後記錄、移到清單立即記錄、Esc 不記錄、Ctrl+R 套用與 Delete 刪除、重開後還原 |
 | `test_launcher.py` | 啟動器的隔離探測與環境清理（Windows 專用旗標，需在 Windows 執行） |
 
-2026-12-05 在 Linux／Python 3.12.14／Textual 8.2.8 驗證：201 通過、2 略過（Windows junction），`test_launcher.py` 的 3 項因 Linux 沒有 `subprocess.CREATE_NO_WINDOW` 而失敗，main 分支在 Linux 上也相同，需於 Windows 執行。pyflakes、編譯檢查、pip-audit（無已知漏洞）與 Bandit（只有 subprocess 的低風險提示，見 [security-review.md](security-review.md)）通過。
+2026-12-10 在 Linux／Python 3.12.14／Textual 8.2.8 驗證：207 通過、2 略過（Windows junction），`test_launcher.py` 的 3 項因 Linux 沒有 `subprocess.CREATE_NO_WINDOW` 而失敗，main 分支在 Linux 上也相同，需於 Windows 執行。pyflakes、編譯檢查、pip-audit（無已知漏洞）與 Bandit（只有 subprocess 的低風險提示，見 [security-review.md](security-review.md)）通過。
 
 效能（Linux 測試機，模擬資料；Windows 實際磁碟會較慢）：
 
@@ -317,7 +324,7 @@ file-finder-tui/
 ├── config.example.json
 ├── config.json             # 本機設定，Git 忽略
 ├── favorites.json          # 本機收藏，Git 忽略
-├── preferences.json        # 類型欄偏好，Git 忽略
+├── preferences.json        # 類型欄偏好與搜尋歷史，Git 忽略
 ├── .file-finder-flat-index.sqlite3   # 索引快取，Git 忽略
 ├── requirements.txt
 ├── README.md
@@ -329,6 +336,7 @@ file-finder-tui/
     ├── test_index.py
     ├── test_index_store.py
     ├── test_query.py
+    ├── test_history.py
     ├── test_search.py
     ├── test_search_options.py
     ├── test_navigation.py

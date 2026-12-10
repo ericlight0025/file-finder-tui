@@ -27,6 +27,7 @@ from ui.index_control import TYPES_DEBOUNCE_SECONDS, IndexControlMixin
 from ui.item_actions import ItemActionsMixin
 from ui.messages import IOResult
 from ui.navigation import Navigation, RequestGate, View
+from ui.search_history import SearchHistoryMixin
 from ui.theme import BLUE_THEME, THEME_OPTIONS
 from ui.widgets import ConfirmOpen, ErrorDetails, FileList
 
@@ -37,7 +38,7 @@ SCOPE_OPTIONS = (("範圍：全部", "all"), ("目前資料夾", "current"), ("�
 SORT_OPTIONS = (("排序：相關性", "relevance"), ("名稱", "name"), ("更新時間↓", "modified"))
 
 
-class FileFinderApp(IndexControlMixin, ItemActionsMixin, App):
+class FileFinderApp(IndexControlMixin, ItemActionsMixin, SearchHistoryMixin, App):
     TITLE = "File Finder"
     CSS_PATH = "app.tcss"
     BINDINGS = [
@@ -56,6 +57,7 @@ class FileFinderApp(IndexControlMixin, ItemActionsMixin, App):
         Binding("ctrl+o", "containing_folder", "所在資料夾", priority=True),
         # 不設 priority：搜尋欄內 Ctrl+K 仍是「刪除游標後文字」；清單有焦點時才複製路徑。
         Binding("ctrl+k", "copy_path", "複製路徑"),
+        Binding("ctrl+r", "search_history", "最近搜尋", priority=True),
         Binding("backspace", "back", "返回", show=False),
     ]
 
@@ -86,6 +88,8 @@ class FileFinderApp(IndexControlMixin, ItemActionsMixin, App):
         self.last_partial_refresh = 0.0
         self.debounce_timer = None
         self.types_timer = None
+        self.history_timer = None
+        self.search_history: tuple[str, ...] = self.preferences.history
         self.favorite_busy = False
         self.last_escape_at: float | None = None
         self.opener = opener or getattr(os, "startfile", None)
@@ -109,7 +113,7 @@ class FileFinderApp(IndexControlMixin, ItemActionsMixin, App):
         # 狀態持續更新，說明區預設收合以保留清單空間。
         with Collapsible(title="狀態／快捷鍵", collapsed=True, id="help"):
             yield Static("正在讀取設定與保存的索引…", id="status", markup=False)
-            yield Static("↑↓／單擊 選取 | Enter／雙擊 開啟 | Ctrl+F 最愛 | Ctrl+O 所在資料夾\n直接打字搜尋 | F5 更新 | Ctrl+F5 重建 | Ctrl+K 複製路徑 | Esc 上一層／連按回首頁 | Ctrl+Q 結束", id="keys", markup=False)
+            yield Static("↑↓／單擊 選取 | Enter／雙擊 開啟 | Ctrl+F 最愛 | Ctrl+O 所在資料夾 | Ctrl+K 複製路徑\n直接打字搜尋 | Ctrl+R 最近搜尋 | F5 更新 | Ctrl+F5 重建 | Esc 上一層／連按回首頁 | Ctrl+Q 結束", id="keys", markup=False)
 
     def on_mount(self) -> None:
         self.set_interval(PROGRESS_INTERVAL_SECONDS, self.refresh_search_progress)
@@ -171,6 +175,7 @@ class FileFinderApp(IndexControlMixin, ItemActionsMixin, App):
         self.post_message(IOResult(generation, "initialize", payload))
 
     def invalidate(self) -> tuple[int, Event]:
+        self.cancel_history_timer()
         if self.debounce_timer is not None:
             self.debounce_timer.stop()
             self.debounce_timer = None
@@ -194,6 +199,7 @@ class FileFinderApp(IndexControlMixin, ItemActionsMixin, App):
     def on_search_input_changed(self, event: Input.Changed) -> None:
         self.menu_inputs[self.active_menu] = event.value
         self.search_changed(event.value)
+        self.schedule_history(event.value.strip())
 
     @on(Input.Changed, "#types")
     def on_types_changed(self, event: Input.Changed) -> None:
@@ -386,6 +392,7 @@ class FileFinderApp(IndexControlMixin, ItemActionsMixin, App):
         if any(selector.has_focus_within for selector in self.query(Select)):
             return
         if isinstance(self.focused, (Input, Tabs)) and event.key in {"down", "up"}:
+            self.remember_search()
             results = self.query_one(FileList)
             results.focus()
             if event.key == "down":
@@ -446,6 +453,7 @@ class FileFinderApp(IndexControlMixin, ItemActionsMixin, App):
         if item is None:
             return
         view.selected = event.option_index
+        self.remember_search()
         if item.is_dir:
             generation, cancel = self.invalidate()
             self.navigation.enter(item.path)

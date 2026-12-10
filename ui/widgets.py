@@ -1,4 +1,4 @@
-"""畫面元件：固定列高的虛擬清單、開檔確認與錯誤清單對話框。"""
+"""畫面元件：固定列高的虛擬清單、開檔確認、錯誤清單與最近搜尋對話框。"""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from textual.strip import Strip
 from textual.widgets import Button, OptionList, Static
 from textual.widgets.option_list import Option
 
-from finder import display_text
+from finder import display_text, remove_query
 
 
 class LazyOptions(Sequence):
@@ -190,3 +190,54 @@ class ErrorDetails(ModalScreen[None]):
 
     def action_close(self) -> None:
         self.dismiss()
+
+
+class HistoryPicker(ModalScreen[tuple[str | None, tuple[str, ...]]]):
+    """最近搜尋：Enter 套用、Delete 刪除該筆、Esc 關閉；回傳（選取的查詢或 None, 剩下的歷史）。"""
+    BINDINGS = [Binding("escape", "close", "關閉"), Binding("delete", "remove", "刪除")]
+    DEFAULT_CSS = """
+    HistoryPicker { align: center middle; background: $background 70%; }
+    HistoryPicker > Vertical { width: 80%; height: auto; max-height: 90%; padding: 1 2; border: round $primary; background: $surface; }
+    HistoryPicker Static { height: auto; }
+    #history-list { height: auto; max-height: 14; margin: 1 0; }
+    """
+
+    def __init__(self, history: tuple[str, ...]):
+        super().__init__()
+        self.history = history
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static("最近搜尋（最多 10 筆，最新的在最上面）", markup=False)
+            yield OptionList(*self.options(), id="history-list", markup=False)
+            yield Static("↑↓ 選取 | Enter 套用 | Delete 刪除這筆 | Esc 關閉", markup=False)
+
+    def options(self) -> list[Option]:
+        if not self.history:
+            return [Option("（還沒有搜尋紀錄）", disabled=True)]
+        return [Option(f"{index}. {display_text(query)}") for index, query in enumerate(self.history, 1)]
+
+    def on_mount(self) -> None:
+        listing = self.query_one("#history-list", OptionList)
+        listing.focus()
+        if self.history:
+            listing.highlighted = 0
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        if 0 <= event.option_index < len(self.history):
+            self.dismiss((self.history[event.option_index], self.history))
+
+    def action_remove(self) -> None:
+        listing = self.query_one("#history-list", OptionList)
+        index = listing.highlighted
+        if index is None or not 0 <= index < len(self.history):
+            return
+        self.history = remove_query(self.history, self.history[index])
+        listing.clear_options()
+        listing.add_options(self.options())
+        if self.history:
+            listing.highlighted = min(index, len(self.history) - 1)
+
+    def action_close(self) -> None:
+        self.dismiss((None, self.history))

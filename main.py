@@ -15,9 +15,9 @@ from ui.app import DOUBLE_ESCAPE_SECONDS, FileFinderApp, SCOPE_OPTIONS, SORT_OPT
 from ui.messages import FavoriteResult, IndexEvent, IOResult
 from ui.navigation import Navigation, RequestGate, View
 from ui.theme import BLUE_THEME, SAGE_THEME, THEME_OPTIONS, WARM_THEME
-from ui.widgets import ConfirmOpen, ErrorDetails, FileList, LazyOptions
+from ui.widgets import ConfirmOpen, ErrorDetails, FileList, HistoryPicker, LazyOptions
 
-__all__ = ["BLUE_THEME", "ConfirmOpen", "DOUBLE_ESCAPE_SECONDS", "ErrorDetails", "FavoriteResult", "FileFinderApp", "FileList",
+__all__ = ["BLUE_THEME", "ConfirmOpen", "DOUBLE_ESCAPE_SECONDS", "ErrorDetails", "FavoriteResult", "FileFinderApp", "FileList", "HistoryPicker",
            "IOResult", "IndexEvent", "LazyOptions", "Navigation", "RequestGate", "SAGE_THEME", "SCOPE_OPTIONS", "SORT_OPTIONS",
            "THEME_OPTIONS", "View", "WARM_THEME", "main"]
 

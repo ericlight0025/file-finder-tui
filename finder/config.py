@@ -1,4 +1,4 @@
-"""設定：讀取 config.json，以及保存使用者在畫面上修改的類型（preferences.json）。"""
+"""設定：讀取 config.json，以及保存使用者在畫面上修改的類型與搜尋歷史（preferences.json）。"""
 
 from __future__ import annotations
 
@@ -8,7 +8,9 @@ import re
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 
+from .history import normalize_history
 from .text import MAX_JSON_BYTES, display_text, read_json, valid_path_text
 
 DEFAULT_EXTENSIONS = ("java", "sql", "txt", "md")
@@ -84,28 +86,52 @@ def load_config(path: Path) -> Config:
 
 
 class Preferences:
-    """畫面上「類型」框的內容；與 config.json 分開保存，避免改寫使用者手寫的設定檔。"""
+    """畫面上「類型」框的內容與搜尋歷史；與 config.json 分開保存，避免改寫使用者手寫的設定檔。"""
 
     def __init__(self, file: Path):
         self.file = file
         self.extensions: tuple[str, ...] | None = None
+        self.history: tuple[str, ...] = ()
         self.error = ""
+        self._lock = Lock()
         try:
             data = read_json(file)
-            value = data.get("extensions") if isinstance(data, dict) else None
-            if not isinstance(value, list) or len(value) > MAX_LIST_ITEMS or any(not isinstance(item, str) for item in value):
-                raise ValueError("類型格式錯誤")
-            self.extensions = normalize_extensions(value)
+            if not isinstance(data, dict):
+                raise ValueError("偏好設定格式錯誤")
+            # 歷史格式錯誤只略過歷史，不影響類型。
+            self.history = normalize_history(data.get("history"))
+            value = data.get("extensions")
+            if value is not None:
+                if not isinstance(value, list) or len(value) > MAX_LIST_ITEMS or any(not isinstance(item, str) for item in value):
+                    raise ValueError("類型格式錯誤")
+                self.extensions = normalize_extensions(value)
         except FileNotFoundError:
             pass
         except (OSError, ValueError):
             self.error = f"無法讀取 {display_text(file.name)}，改用 config.json 的類型。"
 
     def save_extensions(self, extensions: tuple[str, ...]) -> None:
+        with self._lock:
+            self._write(extensions, self.history, "類型")
+            self.extensions = extensions
+            self.error = ""
+
+    def save_history(self, history: tuple[str, ...]) -> None:
+        history = normalize_history(history)
+        with self._lock:
+            self._write(self.extensions, history, "搜尋歷史")
+            self.history = history
+
+    def _write(self, extensions: tuple[str, ...] | None, history: tuple[str, ...], label: str) -> None:
         """同目錄暫存檔、fsync 後原子替換；失敗時保留舊檔。"""
-        serialized = json.dumps({"extensions": list(extensions)}, ensure_ascii=False, indent=2) + "\n"
+        data: dict[str, list[str]] = {}
+        if extensions is not None:
+            data["extensions"] = list(extensions)
+        if history:
+            data["history"] = list(history)
+        serialized = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
         if len(serialized.encode("utf-8")) > MAX_JSON_BYTES:
-            raise ValueError("類型保存失敗：超過 2 MiB 大小限制。")
+            raise ValueError(f"{label}保存失敗：超過 2 MiB 大小限制。")
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.file.parent, prefix=".preferences-", suffix=".tmp", delete=False) as stream:
@@ -115,12 +141,10 @@ class Preferences:
                 os.fsync(stream.fileno())
             os.replace(temporary, self.file)
         except OSError as error:
-            raise ValueError("類型保存失敗，請檢查專案資料夾的寫入權限；本次執行仍會套用。") from error
+            raise ValueError(f"{label}保存失敗，請檢查專案資料夾的寫入權限；本次執行仍會套用。") from error
         finally:
             if temporary is not None:
                 try:
                     temporary.unlink(missing_ok=True)
                 except OSError:
                     pass
-        self.extensions = extensions
-        self.error = ""

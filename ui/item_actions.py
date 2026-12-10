@@ -30,6 +30,7 @@ class ItemActionsMixin:
     def action_containing_folder(self) -> None:
         if isinstance(self.screen, ModalScreen) or not isinstance(self.focused, FileList):
             return
+        self.remember_search()
         selected = self.focused.highlighted
         if selected is not None and selected < len(self.navigation.view.items):
             item = self.navigation.view.items[selected]
@@ -44,6 +45,7 @@ class ItemActionsMixin:
         """清單有焦點時複製選取項目的完整路徑；同時送出終端機剪貼簿要求（OSC 52）。"""
         if isinstance(self.screen, ModalScreen) or not isinstance(self.focused, FileList):
             return
+        self.remember_search()
         selected = self.focused.highlighted
         if selected is not None and selected < len(self.navigation.view.items):
             item = self.navigation.view.items[selected]
