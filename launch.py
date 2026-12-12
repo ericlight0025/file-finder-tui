@@ -24,7 +24,7 @@ def find_python(project: Path) -> Path:
                 [str(candidate), "-I", "-c",
                  "import sys,json,importlib.metadata; print(json.dumps({'python':list(sys.version_info[:3]),'textual':importlib.metadata.version('textual')}))"],
                 capture_output=True, text=True, timeout=10,
-                creationflags=subprocess.CREATE_NO_WINDOW,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except (OSError, subprocess.TimeoutExpired):
             continue
@@ -85,7 +85,7 @@ def main() -> int:
         environment = dict(os.environ)
         for key in ("NO_COLOR", "PYTHONPATH", "PYTHONHOME"):
             environment.pop(key, None)
-        subprocess.Popen(command, cwd=project, env=environment, creationflags=subprocess.CREATE_NEW_CONSOLE)
+        subprocess.Popen(command, cwd=project, env=environment, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
         return 0
     except (OSError, RuntimeError) as error:
         print(f"無法啟動：{error}", file=sys.stderr)
