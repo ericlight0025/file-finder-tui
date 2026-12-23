@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import fnmatch
 import re
+import time
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Callable
@@ -22,6 +23,8 @@ from .paths import path_key
 from .text import name_key
 
 TOKEN_PATTERN = re.compile(r'!?"[^"]*"?|\S+')
+# 只有「重複的括號」（例如 (a+)+、(a|aa)*）會讓比對時間隨檔名長度倍增，其他寫法不必檢查。
+REPEATED_GROUP = re.compile(r"\)(?:[*+]|\{[\d,])")
 SORTS = ("relevance", "name", "modified")
 
 
@@ -40,6 +43,28 @@ class SearchOptions:
 
 
 Predicate = Callable[[Entry], bool]
+
+
+def _never_finishes(pattern: re.Pattern[str]) -> bool:
+    """正規表示式遇到長檔名是否會停不下來；比對到一半無法取消，所以要在搜尋前擋下。
+
+    拿一串重複的字試跑：正常寫法不到 1 毫秒；會爆量的寫法每多一個字時間就加倍，30 個字左右就超過門檻。
+    用執行緒的 CPU 時間計算，電腦忙碌時不會誤判。
+    """
+    source = pattern.pattern.lower()
+    if not REPEATED_GROUP.search(source):
+        return False
+    chars = dict.fromkeys("a0_ " + source)
+    units = [*chars, *re.findall(r"[^\W_]{2,}", source)]
+    tails = ["\0", "a", "0", *(char for char in chars if not char.isalnum())]
+    for unit in units:
+        for tail in tails:
+            for count in range(1, 41):
+                started = time.thread_time()
+                pattern.search(unit * count + tail)
+                if time.thread_time() - started > 0.05:
+                    return True
+    return False
 
 
 def _full_path_key(entry: Entry) -> str:
@@ -67,6 +92,8 @@ def _term_predicate(raw: str) -> tuple[Predicate, str | None]:
             pattern = re.compile(raw[6:], re.IGNORECASE)
         except re.error as error:
             raise QueryError(f"正規表示式錯誤：{error}") from error
+        if _never_finishes(pattern):
+            raise QueryError("這個正規表示式遇到長檔名會停不下來：重複的括號裡又有重複。請少一層，例如 (a+)+ 改成 a+")
         return (lambda entry: pattern.search(entry[NAME]) is not None), None
     text = name_key(raw)
     if "*" in text or "?" in text:

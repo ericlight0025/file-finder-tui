@@ -14,6 +14,7 @@ from .query import Query, QueryError, SearchOptions, compile_query, entry_sort_k
 from .scanner import scan
 
 CANCEL_CHECK_EVERY = 50_000
+SLOW_CANCEL_CHECK_EVERY = 2_000  # 正規表示式等逐筆呼叫的條件較慢，取消要檢查得更勤
 
 
 def entry_item(entry: Entry) -> Item:
@@ -68,10 +69,11 @@ def filter_entries(entries: list[Entry], query: Query, cancel: Event, scope=None
     count = len(entries)
     rank = query.rank
     words = query.simple_words
-    for start in range(0, count, CANCEL_CHECK_EVERY):
+    step = CANCEL_CHECK_EVERY if words is not None else min(CANCEL_CHECK_EVERY, SLOW_CANCEL_CHECK_EVERY)
+    for start in range(0, count, step):
         if cancel.is_set():
             return None
-        chunk = entries[start:min(count, start + CANCEL_CHECK_EVERY)]
+        chunk = entries[start:min(count, start + step)]
         if scope is not None:
             chunk = [entry for entry in chunk if scope(entry)]
         # 一般關鍵字（最常見）走最快的路徑：直接比對名稱字串，不經過函式呼叫。
